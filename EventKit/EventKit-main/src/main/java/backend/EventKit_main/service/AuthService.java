@@ -19,14 +19,22 @@ public class AuthService {
     private final JwtUtil jwtUtil;
     private final OtpService otpService;
     private final RefreshTokenService refreshTokenService;
+    private final EmailService emailService;
 
     public AuthService(UserRepository userRepository, PasswordEncoder passwordEncoder, JwtUtil jwtUtil,
-                        OtpService otpService, RefreshTokenService refreshTokenService) {
+                        OtpService otpService, RefreshTokenService refreshTokenService, EmailService emailService) {
         this.userRepository = userRepository;
         this.passwordEncoder = passwordEncoder;
         this.jwtUtil = jwtUtil;
         this.otpService = otpService;
         this.refreshTokenService = refreshTokenService;
+        this.emailService = emailService;
+    }
+
+    /** Buoc xac nhan OTP (chua doi mat khau) - de bao sai ma ngay, khong bat nhap mat khau moi roi moi bao loi. */
+    public void verifyOtp(VerifyOtpRequest req) {
+        String purpose = "REGISTER".equalsIgnoreCase(req.getPurpose()) ? "REGISTER" : "RESET_PASSWORD";
+        otpService.check(req.getEmail(), purpose, req.getOtp());
     }
 
     /** Buoc 1: nguoi dung nhap email -> he thong gui OTP qua email that. */
@@ -68,11 +76,36 @@ public class AuthService {
 
     @Transactional
     public void resetPassword(ResetPasswordRequest req) {
-        otpService.verify(req.getEmail(), "RESET_PASSWORD", req.getOtp());
-        User user = userRepository.findByEmail(req.getEmail())
+        User user = userRepository.findByEmail(req.getEmail().trim())
                 .orElseThrow(() -> new BadRequestException("Email này chưa có tài khoản"));
+        otpService.verify(req.getEmail(), "RESET_PASSWORD", req.getOtp());
         user.setPasswordHash(passwordEncoder.encode(req.getNewPassword()));
         userRepository.save(user);
+        refreshTokenService.revokeAll(user.getId()); // dang xuat moi thiet bi dang dang nhap
+        emailService.sendPasswordChanged(user.getEmail(), user.getFullName(), true);
+    }
+
+    /** Nguoi dung dang dang nhap tu doi mat khau (can mat khau hien tai). */
+    @Transactional
+    public void changePassword(Long userId, ChangePasswordRequest req) {
+        User user = userRepository.findById(userId)
+                .orElseThrow(() -> new UnauthorizedException("Không tìm thấy người dùng"));
+        if (!passwordEncoder.matches(req.getCurrentPassword(), user.getPasswordHash())) {
+            throw new BadRequestException("Mật khẩu hiện tại không đúng. Nếu bạn đăng nhập bằng Google/Facebook "
+                    + "và chưa có mật khẩu, hãy dùng \"Quên mật khẩu\" để tạo mật khẩu");
+        }
+        if (passwordEncoder.matches(req.getNewPassword(), user.getPasswordHash())) {
+            throw new BadRequestException("Mật khẩu mới phải khác mật khẩu hiện tại");
+        }
+        user.setPasswordHash(passwordEncoder.encode(req.getNewPassword()));
+        userRepository.save(user);
+        refreshTokenService.revokeAll(user.getId()); // cac thiet bi khac phai dang nhap lai
+        emailService.sendPasswordChanged(user.getEmail(), user.getFullName(), false);
+    }
+
+    /** Dang xuat: thu hoi refresh token cua thiet bi nay. */
+    public void logout(String refreshToken) {
+        if (refreshToken != null && !refreshToken.isBlank()) refreshTokenService.revoke(refreshToken);
     }
 
     public AuthResponse login(LoginRequest req, boolean adminOnly) {

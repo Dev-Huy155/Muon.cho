@@ -1,0 +1,3 @@
+-- Ly do huy / tu choi do nguoi dung chon (hien cho ben con lai va admin)
+BEGIN EXECUTE IMMEDIATE 'ALTER TABLE RENTALS ADD (CANCEL_NOTE VARCHAR2(500))'; EXCEPTION WHEN OTHERS THEN IF SQLCODE != -1430 THEN RAISE; END IF; END;
+/

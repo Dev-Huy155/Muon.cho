@@ -1,0 +1,10 @@
+target/
+.git/
+.idea/
+.vscode/
+uploads/
+uploads-private/
+application-local*.properties
+application-docker*.properties
+*.env
+.env*

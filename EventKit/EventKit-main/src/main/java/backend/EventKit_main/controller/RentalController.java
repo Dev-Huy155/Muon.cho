@@ -1,5 +1,7 @@
 package backend.EventKit_main.controller;
 
+import backend.EventKit_main.dto.rental.BatchRentalRequest;
+import backend.EventKit_main.dto.rental.BatchRentalResponse;
 import backend.EventKit_main.dto.rental.DisputeRequest;
 import backend.EventKit_main.dto.rental.RentalRequest;
 import backend.EventKit_main.dto.rental.RentalResponse;
@@ -11,6 +13,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
+import java.util.Map;
 
 @RestController
 @RequestMapping("/api/rentals")
@@ -28,6 +31,12 @@ public class RentalController {
         return ResponseEntity.ok(rentalService.create(currentUser.getUserId(), req, http.getRemoteAddr()));
     }
 
+    /** Dat nhieu mon trong gio cung luc, tra tien mot lan (tra ve ma nhom G-...). */
+    @PostMapping("/batch")
+    public ResponseEntity<BatchRentalResponse> createBatch(@RequestBody BatchRentalRequest req, HttpServletRequest http) {
+        return ResponseEntity.ok(rentalService.createBatch(currentUser.getUserId(), req, http.getRemoteAddr()));
+    }
+
     @GetMapping("/mine")
     public ResponseEntity<List<RentalResponse>> mine() { return ResponseEntity.ok(rentalService.getMyRentals(currentUser.getUserId())); }
 
@@ -40,6 +49,18 @@ public class RentalController {
     @PutMapping("/{id}/status")
     public ResponseEntity<RentalResponse> updateStatus(@PathVariable String id, @RequestBody RentalStatusRequest req) {
         return ResponseEntity.ok(rentalService.updateStatus(currentUser.getUserId(), id, req));
+    }
+
+    /** Bao truoc phi huy / so tien duoc hoan neu nguoi thue huy ngay bay gio. */
+    @GetMapping("/{id}/cancel-preview")
+    public ResponseEntity<RentalService.CancelQuote> cancelPreview(@PathVariable String id) {
+        return ResponseEntity.ok(rentalService.cancelPreview(currentUser.getUserId(), id));
+    }
+
+    /** Anh tinh trang do luc giao / tra. */
+    @GetMapping("/{id}/evidence")
+    public ResponseEntity<List<Map<String, Object>>> evidence(@PathVariable String id) {
+        return ResponseEntity.ok(rentalService.getEvidence(currentUser.getUserId(), currentUser.isAdmin(), id));
     }
 
     @PostMapping("/{id}/dispute")

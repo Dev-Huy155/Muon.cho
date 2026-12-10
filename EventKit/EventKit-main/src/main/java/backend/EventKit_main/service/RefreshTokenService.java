@@ -51,6 +51,12 @@ public class RefreshTokenService {
                 .orElseThrow(() -> new UnauthorizedException("Không tìm thấy người dùng"));
     }
 
+    /** Dang xuat khoi moi thiet bi (doi mat khau, dat lai mat khau). */
+    @org.springframework.transaction.annotation.Transactional
+    public void revokeAll(Long userId) {
+        refreshTokenRepository.revokeAllForUser(userId);
+    }
+
     public void revoke(String rawToken) {
         refreshTokenRepository.findByTokenHashAndRevoked(rawToken, 0).ifPresent(rt -> {
             rt.setRevoked(1);

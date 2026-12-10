@@ -2,7 +2,7 @@
 // role is kept only to distinguish admin accounts — regular users use isOwner
 export type Role = "user" | "admin";
 export type KYCStatus = "none" | "pending" | "verified" | "rejected";
-export type ItemStatus = "pending_review" | "active" | "rejected" | "inactive";
+export type ItemStatus = "draft" | "pending_review" | "active" | "rejected" | "inactive";
 export type RentalStatus = "escrow_held" | "confirmed" | "item_received" | "in_use" | "returned" | "deposit_refunded" | "cancelled" | "disputed";
 export type PayoutStatus = "pending" | "released" | "held";
 export type DisputeStatus = "open" | "resolved" | "closed";
@@ -29,6 +29,21 @@ export interface OwnerProfile {
   pickupAddress: string;
   bankAccount: string; // e.g. "Vietcombank — 123456789"
   verifiedAt: string;  // ISO date string, set when admin approves KYC
+  // ---- Đăng ký 3 bước ----
+  city?: string;
+  district?: string;
+  addressDetail?: string;
+  deliveryPickup?: boolean;
+  deliveryShip?: boolean;
+  bankBin?: string;
+  bankName?: string;
+  bankAccountNoMasked?: string;
+  bankAccountName?: string;
+  hasBank?: boolean;
+  /** 0 chưa xong · 1 xong gian hàng · 2 xong tài khoản nhận tiền (bước 3 là KYC) */
+  onboardingStep?: number;
+  kycStatus?: string;
+  bankNameMatchesUser?: boolean;
 }
 
 export interface Item {
@@ -51,6 +66,24 @@ export interface Item {
   availability: "available" | "almost_full" | "unavailable";
   createdAt: string;
   adminRejectReason?: string;
+  // ---- Phân loại + số lượng ----
+  /** "Size", "Màu"... ; không có = sản phẩm một loại */
+  variantLabel?: string | null;
+  /** Thuê tối thiểu bao nhiêu cái mỗi đơn */
+  minQuantity?: number;
+  /** Tổng số cái của các phân loại đang hiện */
+  totalQuantity?: number;
+  variants?: ItemVariant[];
+}
+
+export interface ItemVariant {
+  id: number;
+  /** "default" khi sản phẩm một loại */
+  name: string;
+  quantity: number;
+  dailyPrice: number;
+  deposit: number;
+  hidden?: boolean;
 }
 
 export interface Rental {
@@ -77,6 +110,22 @@ export interface Rental {
   escrowReleasedAt?: string;
   hasDispute?: boolean;
   incidentReport?: string;
+  /** Các đơn đặt cùng lúc từ giỏ hàng (trả tiền một lần) */
+  paymentGroupId?: string | null;
+  /** held | claimed | disputed | released | partially_deducted | forfeited */
+  depositStatus?: string | null;
+  returnedAt?: string | null;
+  // ---- Phân loại + số lượng ----
+  variantId?: number | null;
+  /** null khi sản phẩm một loại */
+  variantName?: string | null;
+  quantity?: number;
+  // ---- Hủy đơn ----
+  cancelReason?: string;
+  cancelNote?: string;
+  cancelFee?: number;
+  cancelledAt?: string;
+  cancelledBy?: "renter" | "owner" | "system" | null;
 }
 
 export interface Review {
@@ -98,6 +147,9 @@ export interface Payout {
   status: PayoutStatus;
   releasedAt?: string;
   expectedAt?: string;
+  transferredAt?: string | null;
+  /** Đã cộng vào ví Mượn.Chợ (chủ đồ tự rút) */
+  inWallet?: boolean;
 }
 
 export interface Dispute {

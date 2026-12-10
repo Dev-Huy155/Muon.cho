@@ -1,7 +1,14 @@
 import { useState, useEffect } from "react";
-import { api, tokenStore } from "./api1";
+import { useLiveRefresh } from "./live";
+import { api, tokenStore, API_URL } from "./api1";
 import { AdminDepositDisputes } from "./CommerceScreens";
 import { AdminExchangePanel } from "./ExchangeScreens";
+import {
+  AdminTransfersPanel,
+  rentalOpsApi,
+  type AdminStats,
+  type AdminSetting,
+} from "./RentalOps";
 import {
   Routes,
   Route,
@@ -23,13 +30,6 @@ import {
 import {
   fmt,
   toDisplay,
-  USERS,
-  ITEMS,
-  RENTALS,
-  PAYOUTS,
-  DISPUTES,
-  KYC_APPLICATIONS,
-  REVENUE_DATA,
   type User,
   type Item,
   type Rental,
@@ -139,27 +139,31 @@ function ToastBar({
 }
 
 // ─── SIDEBAR NAV ──────────────────────────────────────────────────────────────
-const NAV_ITEMS = [
+type BadgeKey = "kyc" | "products" | "disputes";
+type Badges = Record<BadgeKey, number>;
+
+const NAV_ITEMS: { to: string; label: string; icon: string; badgeKey?: BadgeKey }[] = [
   { to: "/admin/dashboard", label: "Tổng quan", icon: "▦" },
   {
     to: "/admin/kyc",
     label: "KYC",
     icon: "🪪",
-    badge: KYC_APPLICATIONS.filter((k) => k.status === "pending").length,
+    badgeKey: "kyc",
   },
   { to: "/admin/users", label: "Người dùng", icon: "👥" },
   {
     to: "/admin/products",
     label: "Sản phẩm",
     icon: "📦",
-    badge: ITEMS.filter((i) => i.status === "pending_review").length,
+    badgeKey: "products",
   },
   { to: "/admin/transactions", label: "Giao dịch", icon: "💹" },
+  { to: "/admin/transfers", label: "Chuyển tiền", icon: "💸" },
   {
     to: "/admin/disputes",
     label: "Tranh chấp",
     icon: "⚖",
-    badge: DISPUTES.filter((d) => d.status === "open").length,
+    badgeKey: "disputes",
   },
   { to: "/admin/settings", label: "Cài đặt", icon: "⚙" },
 ];
@@ -169,11 +173,13 @@ function Sidebar({
   onLogout,
   collapsed,
   onToggle,
+  badges,
 }: {
   admin: User;
   onLogout: () => void;
   collapsed: boolean;
   onToggle: () => void;
+  badges: Badges;
 }) {
   return (
     <aside
@@ -212,7 +218,10 @@ function Sidebar({
 
       {/* Nav */}
       <nav className="flex-1 py-4 overflow-y-auto">
-        {NAV_ITEMS.map((item) => (
+        {NAV_ITEMS.map((nav) => ({
+          ...nav,
+          badge: nav.badgeKey ? badges[nav.badgeKey] : undefined,
+        })).map((item) => (
           <NavLink
             key={item.to}
             to={item.to}
@@ -279,6 +288,25 @@ function TopBar({
     month: "long",
     year: "numeric",
   });
+  // "ok": máy chủ báo UP · "warn": máy chủ có trả lời nhưng một thành phần (DB, email...) báo lỗi
+  // "down": không gọi được máy chủ (mạng / backend tắt) · null: đang kiểm tra
+  const [health, setHealth] = useState<"ok" | "warn" | "down" | null>(null);
+  useEffect(() => {
+    let alive = true;
+    const check = () =>
+      fetch(`${API_URL}/actuator/health`, { cache: "no-store" })
+        .then(async (res) => {
+          const body = await res.json().catch(() => null);
+          if (alive) setHealth(res.ok && body?.status === "UP" ? "ok" : "warn");
+        })
+        .catch(() => alive && setHealth("down"));
+    check();
+    const t = setInterval(check, 60000);
+    return () => {
+      alive = false;
+      clearInterval(t);
+    };
+  }, []);
   return (
     <header
       className={`sticky top-0 z-20 bg-white/80 backdrop-blur border-b border-slate-100 transition-all ${collapsed ? "ml-16" : "ml-56"}`}
@@ -293,9 +321,20 @@ function TopBar({
         <div className="flex items-center gap-4 text-xs text-slate-400">
           <span className="font-mono">{now}</span>
           <div className="flex items-center gap-1.5">
-            <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-            <span className="text-emerald-600 font-medium">
-              Hệ thống ổn định
+            <span
+              className={`w-2 h-2 rounded-full ${health === "down" ? "bg-red-500" : health === "warn" ? "bg-amber-400" : health === "ok" ? "bg-emerald-400 animate-pulse" : "bg-slate-300"}`}
+            />
+            <span
+              className={`font-medium ${health === "down" ? "text-red-600" : health === "warn" ? "text-amber-600" : health === "ok" ? "text-emerald-600" : "text-slate-400"}`}
+              title={health === "warn" ? "Máy chủ vẫn chạy nhưng /actuator/health không báo UP (thường do cấu hình email hoặc thiếu actuator)" : undefined}
+            >
+              {health === null
+                ? "Đang kiểm tra hệ thống…"
+                : health === "ok"
+                  ? "Hệ thống ổn định"
+                  : health === "warn"
+                    ? "Máy chủ đang chạy · cần kiểm tra"
+                    : "Mất kết nối máy chủ"}
             </span>
           </div>
         </div>
@@ -486,43 +525,72 @@ function Modal({
 }
 
 // ─── DASHBOARD ────────────────────────────────────────────────────────────────
+const ACTIVE_STATUSES = [
+  "escrow_held",
+  "confirmed",
+  "item_received",
+  "in_use",
+  "returned",
+  "disputed",
+];
+
+function trendOf(pct: number | null | undefined) {
+  if (pct == null || !isFinite(pct)) return undefined;
+  return {
+    dir: (pct >= 0 ? "up" : "down") as "up" | "down",
+    val: `${Math.abs(pct).toLocaleString("vi-VN")}%`,
+  };
+}
+
 function Dashboard({
   rentals,
   users,
+  items,
   kycApps,
   disputes,
+  stats,
+  statsError,
 }: {
   rentals: Rental[];
   users: User[];
+  items: Item[];
   kycApps: KYCApplication[];
   disputes: Dispute[];
+  stats: AdminStats | null;
+  statsError: string;
 }) {
-  const totalRevenue = REVENUE_DATA.reduce((s, d) => s + d.revenue, 0);
   const pendingKyc = kycApps.filter((k) => k.status === "pending").length;
   const openDisputes = disputes.filter((d) => d.status === "open").length;
+  const pendingItems = items.filter((i) => i.status === "pending_review").length;
   const activeRentals = rentals.filter((r) =>
-    ["escrow_held", "confirmed", "in_use"].includes(r.status),
+    ACTIVE_STATUSES.includes(r.status),
   ).length;
+  const monthly = stats?.monthly ?? [];
+  const members = users.filter((u) => u.role !== "admin");
 
   return (
     <div className="space-y-8">
       {/* Stats */}
       <div className="grid grid-cols-2 xl:grid-cols-4 gap-4">
         <StatCard
-          label="Tổng doanh thu"
-          value={fmt(totalRevenue)}
-          sub="6 tháng gần nhất"
+          label="Doanh thu nền tảng"
+          value={stats ? fmt(stats.revenue) : "…"}
+          sub={
+            stats
+              ? `Phí dịch vụ · tháng này ${fmt(stats.revenueThisMonth)} · GMV ${fmt(stats.gmv)}`
+              : statsError || "Đang tải…"
+          }
           color="bg-[#FF5428]/10 text-[#FF5428]"
           icon="💰"
-          trend={{ dir: "up", val: "12%" }}
+          trend={trendOf(stats?.revenueTrendPct)}
         />
         <StatCard
           label="Người dùng"
-          value={users.length}
-          sub={`${users.filter((u) => u.isOwner).length} cho thuê · ${users.filter((u) => !u.isOwner && u.role !== "admin").length} thuê`}
+          value={members.length}
+          sub={`${members.filter((u) => u.isOwner).length} cho thuê · ${members.filter((u) => !u.isOwner).length} thuê${stats ? ` · +${stats.newUsersThisMonth} tháng này` : ""}`}
           color="bg-blue-50 text-blue-600"
           icon="👥"
-          trend={{ dir: "up", val: "8%" }}
+          trend={trendOf(stats?.userTrendPct)}
         />
         <StatCard
           label="Đang thuê"
@@ -533,12 +601,8 @@ function Dashboard({
         />
         <StatCard
           label="Cần xử lý"
-          value={
-            pendingKyc +
-            openDisputes +
-            ITEMS.filter((i) => i.status === "pending_review").length
-          }
-          sub={`${pendingKyc} KYC · ${openDisputes} tranh chấp`}
+          value={pendingKyc + openDisputes + pendingItems}
+          sub={`${pendingKyc} KYC · ${pendingItems} sản phẩm · ${openDisputes} tranh chấp`}
           color="bg-red-50 text-red-500"
           icon="⚠"
         />
@@ -547,9 +611,9 @@ function Dashboard({
       {/* Charts */}
       <div className="grid lg:grid-cols-2 gap-6">
         <div className="bg-white rounded-2xl border border-slate-100 shadow-sm p-6">
-          <SH title="Doanh thu nền tảng" sub="6 tháng gần nhất (VNĐ)" />
+          <SH title="Doanh thu nền tảng" sub="Phí dịch vụ 6 tháng gần nhất (VNĐ)" />
           <ResponsiveContainer width="100%" height={200}>
-            <AreaChart data={REVENUE_DATA}>
+            <AreaChart data={monthly}>
               <defs>
                 <linearGradient id="revGrad" x1="0" y1="0" x2="0" y2="1">
                   <stop offset="5%" stopColor="#FF5428" stopOpacity={0.15} />
@@ -564,7 +628,13 @@ function Dashboard({
                 tickLine={false}
               />
               <YAxis
-                tickFormatter={(v) => (v / 1000000).toFixed(0) + "M"}
+                tickFormatter={(v) =>
+                  v >= 1000000
+                    ? (v / 1000000).toLocaleString("vi-VN", { maximumFractionDigits: 1 }) + "M"
+                    : v >= 1000
+                      ? Math.round(v / 1000) + "K"
+                      : String(v)
+                }
                 tick={{ fontSize: 10, fill: "#94A3B8" }}
                 axisLine={false}
                 tickLine={false}
@@ -589,9 +659,9 @@ function Dashboard({
           </ResponsiveContainer>
         </div>
         <div className="bg-white rounded-2xl border border-slate-100 shadow-sm p-6">
-          <SH title="Số đơn theo tháng" />
+          <SH title="Số đơn theo tháng" sub="Đơn đã thanh toán, không tính đơn hủy" />
           <ResponsiveContainer width="100%" height={200}>
-            <BarChart data={REVENUE_DATA} barSize={28}>
+            <BarChart data={monthly} barSize={28}>
               <CartesianGrid strokeDasharray="3 3" stroke="#F1F5F9" />
               <XAxis
                 dataKey="month"
@@ -637,7 +707,7 @@ function Dashboard({
             },
             {
               label: "Sản phẩm chờ duyệt",
-              count: ITEMS.filter((i) => i.status === "pending_review").length,
+              count: pendingItems,
               to: "/admin/products",
               color: "from-blue-500/10 to-blue-500/5 border-blue-200",
               dot: "bg-blue-400",
@@ -1325,28 +1395,29 @@ function ProductApproval({
 }
 
 // ─── TRANSACTIONS ─────────────────────────────────────────────────────────────
-function Transactions({ rentals }: { rentals: Rental[] }) {
+function Transactions({
+  rentals,
+  stats,
+}: {
+  rentals: Rental[];
+  stats: AdminStats | null;
+}) {
   const [filter, setFilter] = useState("ALL");
   const filtered =
     filter === "ALL"
       ? rentals
-      : filter === "escrow"
-        ? rentals.filter((r) =>
-            ["escrow_held", "confirmed", "in_use"].includes(r.status),
-          )
-        : filter === "done"
-          ? rentals.filter((r) => r.status === "deposit_refunded")
-          : rentals.filter((r) => r.status === "cancelled");
+      : filter === "pending"
+        ? rentals.filter((r) => (r.status as string) === "pending_payment")
+        : filter === "escrow"
+          ? rentals.filter((r) => ACTIVE_STATUSES.includes(r.status))
+          : filter === "done"
+            ? rentals.filter((r) => r.status === "deposit_refunded")
+            : rentals.filter((r) => r.status === "cancelled");
 
-  const escrow = rentals
-    .filter((r) => ["escrow_held", "confirmed", "in_use"].includes(r.status))
-    .reduce((s, r) => s + r.total, 0);
-  const released = rentals
-    .filter((r) => r.status === "deposit_refunded")
-    .reduce((s, r) => s + r.rentalFee, 0);
-  const refunded = rentals
-    .filter((r) => r.status === "deposit_refunded")
-    .reduce((s, r) => s + r.deposit, 0);
+  const escrowOrders = rentals.filter((r) => ACTIVE_STATUSES.includes(r.status));
+  const escrow = stats?.escrowHeld ?? escrowOrders.reduce((s, r) => s + r.total, 0);
+  const released = stats?.payoutReleased;
+  const refunded = stats?.refundTotal;
 
   return (
     <div className="space-y-6">
@@ -1357,25 +1428,34 @@ function Transactions({ rentals }: { rentals: Rental[] }) {
           </p>
           <p className="text-2xl font-bold text-blue-600">{fmt(escrow)}</p>
           <p className="text-xs text-slate-400 mt-1">
-            {
-              rentals.filter((r) =>
-                ["escrow_held", "confirmed", "in_use"].includes(r.status),
-              ).length
-            }{" "}
-            đơn
+            {stats?.escrowOrders ?? escrowOrders.length} đơn đang diễn ra
           </p>
         </div>
         <div className="bg-white rounded-2xl border border-emerald-100 p-5 shadow-sm">
           <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-2">
             ĐÃ GIẢI NGÂN OWNER
           </p>
-          <p className="text-2xl font-bold text-emerald-600">{fmt(released)}</p>
+          <p className="text-2xl font-bold text-emerald-600">
+            {released != null ? fmt(released) : "…"}
+          </p>
+          {stats && (
+            <p className="text-xs text-slate-400 mt-1">
+              Đã chuyển khoản {fmt(stats.payoutTransferred)}
+            </p>
+          )}
         </div>
         <div className="bg-white rounded-2xl border border-violet-100 p-5 shadow-sm">
           <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-2">
-            ĐÃ HOÀN CỌC RENTER
+            HOÀN TIỀN RENTER
           </p>
-          <p className="text-2xl font-bold text-violet-600">{fmt(refunded)}</p>
+          <p className="text-2xl font-bold text-violet-600">
+            {refunded != null ? fmt(refunded) : "…"}
+          </p>
+          {stats && (
+            <p className="text-xs text-slate-400 mt-1">
+              Hoàn cọc + hoàn do hủy · đã chuyển {fmt(stats.refundTransferred)}
+            </p>
+          )}
         </div>
       </div>
 
@@ -1383,8 +1463,9 @@ function Transactions({ rentals }: { rentals: Rental[] }) {
         <div className="flex gap-1.5 flex-wrap">
           {[
             ["ALL", "Tất cả"],
+            ["pending", "Chờ thanh toán"],
             ["escrow", "Đang Escrow"],
-            ["done", "Đã giải ngân"],
+            ["done", "Hoàn tất"],
             ["cancelled", "Đã hủy"],
           ].map(([v, l]) => (
             <button
@@ -1407,8 +1488,10 @@ function Transactions({ rentals }: { rentals: Rental[] }) {
           "Thuê",
           "Cọc",
           "Phí DV",
+          "Phí giao",
           "Tổng",
           "Trạng thái",
+          "Ngày tạo",
         ]}
       >
         {filtered.map((r) => (
@@ -1429,12 +1512,16 @@ function Transactions({ rentals }: { rentals: Rental[] }) {
             <Td mono muted>
               {fmt(r.serviceFee)}
             </Td>
+            <Td mono muted>
+              {fmt((r as Rental & { deliveryFee?: number }).deliveryFee ?? 0)}
+            </Td>
             <Td mono bold>
               {fmt(r.total)}
             </Td>
             <Td>
               <Chip s={r.status} />
             </Td>
+            <Td muted>{toDisplay(r.createdAt)}</Td>
           </Tr>
         ))}
       </Table>
@@ -1660,25 +1747,85 @@ function DisputeMgmt(props: Parameters<typeof DisputeMgmtInner>[0]) {
   );
 }
 
+const FEE_KEY = "service_fee_rate";
+const SETTING_LABELS: Record<string, string> = {
+  min_rental_days: "Số ngày thuê tối thiểu",
+  payout_delay_days: "Số ngày chờ trước khi giải ngân",
+  payment_timeout_minutes: "Phút chờ thanh toán trước khi tự hủy",
+  late_cancel_hours: "Hủy muộn nếu trong (giờ) trước ngày nhận",
+  late_cancel_fee_pct: "Phí hủy muộn (% tiền thuê)",
+  no_show_fee_pct: "Phí khách không đến nhận (% tiền thuê)",
+  flake_limit: "Số lần vi phạm tối đa (0 = tắt)",
+  flake_window_days: "Số ngày tính lần vi phạm",
+};
+
 function Settings({
   toast,
 }: {
   toast: (m: string, t?: "success" | "error" | "warning") => void;
 }) {
-  const [fee, setFee] = useState(5);
+  const [list, setList] = useState<AdminSetting[] | null>(null);
+  const [draft, setDraft] = useState<Record<string, string>>({});
+  const [loadError, setLoadError] = useState("");
   const [saving, setSaving] = useState(false);
-  const [escrowDelay, setEscrowDelay] = useState(48);
-  const [maxAttempts, setMaxAttempts] = useState(5);
-  const [email, setEmail] = useState("admin@mail.com");
 
-  function save(e: React.FormEvent) {
-    e.preventDefault();
-    setSaving(true);
-    setTimeout(() => {
-      setSaving(false);
-      toast(`Đã lưu cài đặt — phí dịch vụ: ${fee}%`, "success");
-    }, 600);
+  function load() {
+    setLoadError("");
+    rentalOpsApi
+      .adminSettings()
+      .then((rows) => {
+        setList(rows);
+        setDraft(Object.fromEntries(rows.map((r) => [r.key, r.value ?? ""])));
+      })
+      .catch((e) => setLoadError(e.message));
   }
+  useEffect(load, []);
+
+  const feePct = Math.round(Number(draft[FEE_KEY] ?? 0) * 1000) / 10;
+  const changed = (list ?? []).filter((r) => (draft[r.key] ?? "") !== (r.value ?? ""));
+
+  async function save(e: React.FormEvent) {
+    e.preventDefault();
+    if (!changed.length) {
+      toast("Không có thay đổi nào", "warning");
+      return;
+    }
+    for (const r of changed) {
+      const v = draft[r.key];
+      if (v.trim() === "" || isNaN(Number(v)) || Number(v) < 0) {
+        toast(`Giá trị không hợp lệ: ${SETTING_LABELS[r.key] ?? r.key}`, "error");
+        return;
+      }
+    }
+    setSaving(true);
+    try {
+      for (const r of changed) await rentalOpsApi.updateSetting(r.key, draft[r.key].trim());
+      toast(`Đã lưu ${changed.length} cài đặt`, "success");
+      load();
+    } catch (err: any) {
+      toast(err.message, "error");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  if (loadError)
+    return (
+      <div className="max-w-2xl bg-white rounded-2xl border border-red-100 p-6 text-sm text-red-600">
+        Không tải được cài đặt: {loadError}{" "}
+        <button onClick={load} className="underline ml-2">
+          Thử lại
+        </button>
+      </div>
+    );
+  if (!list)
+    return (
+      <div className="max-w-2xl bg-white rounded-2xl border border-slate-100 p-6 text-sm text-slate-400 flex items-center gap-2">
+        <Spinner /> Đang tải cài đặt…
+      </div>
+    );
+
+  const others = list.filter((r) => r.key !== FEE_KEY);
 
   return (
     <div className="max-w-2xl space-y-6">
@@ -1686,121 +1833,104 @@ function Settings({
         onSubmit={save}
         className="bg-white rounded-2xl border border-slate-100 shadow-sm p-6 space-y-6"
       >
-        <div>
-          <h3 className="font-bold text-slate-900 mb-4 pb-3 border-b border-slate-100">
-            Phí & Hoa hồng
-          </h3>
-          <div className="space-y-4">
-            <div>
-              <div className="flex items-center justify-between mb-2">
-                <label className="text-sm font-semibold text-slate-700">
-                  Phí dịch vụ nền tảng
-                </label>
-                <span className="text-2xl font-bold text-[#FF5428] font-mono">
-                  {fee}%
-                </span>
-              </div>
-              <input
-                type="range"
-                min={1}
-                max={20}
-                value={fee}
-                onChange={(e) => setFee(Number(e.target.value))}
-                className="w-full accent-[#FF5428]"
-              />
-              <div className="flex justify-between text-xs text-slate-400 mt-1">
-                <span>1% (thấp nhất)</span>
-                <span>20% (cao nhất)</span>
-              </div>
-              <div className="mt-4 bg-slate-50 rounded-xl p-4 text-sm">
-                <p className="font-semibold text-slate-700 mb-2">
-                  Ví dụ đơn 1.000.000₫:
-                </p>
-                <div className="space-y-1 text-slate-500">
-                  <div className="flex justify-between">
-                    <span>Tiền thuê</span>
-                    <span className="font-mono">1.000.000₫</span>
-                  </div>
-                  <div className="flex justify-between text-[#FF5428]">
-                    <span>Phí nền tảng ({fee}%)</span>
-                    <span className="font-mono">
-                      {fmt(Math.round((1000000 * fee) / 100))}
-                    </span>
-                  </div>
-                  <div className="flex justify-between font-semibold border-t border-slate-200 pt-1 mt-1 text-slate-900">
-                    <span>Owner nhận</span>
-                    <span className="font-mono">
-                      {fmt(Math.round(1000000 * (1 - fee / 100)))}
-                    </span>
-                  </div>
-                </div>
-              </div>
+        {draft[FEE_KEY] != null && (
+          <div>
+            <h3 className="font-bold text-slate-900 mb-4 pb-3 border-b border-slate-100">
+              Phí & Hoa hồng
+            </h3>
+            <div className="flex items-center justify-between mb-2">
+              <label className="text-sm font-semibold text-slate-700">
+                Phí dịch vụ nền tảng
+              </label>
+              <span className="text-2xl font-bold text-[#FF5428] font-mono">
+                {feePct}%
+              </span>
             </div>
-          </div>
-        </div>
-
-        <div>
-          <h3 className="font-bold text-slate-900 mb-4 pb-3 border-b border-slate-100">
-            Thời gian giải ngân Escrow
-          </h3>
-          <div className="flex items-center gap-4">
             <input
               type="range"
-              min={12}
-              max={72}
-              step={12}
-              value={escrowDelay}
-              onChange={(e) => setEscrowDelay(Number(e.target.value))}
-              className="flex-1 accent-[#FF5428]"
+              min={0}
+              max={20}
+              step={0.5}
+              value={feePct}
+              onChange={(e) =>
+                setDraft((d) => ({
+                  ...d,
+                  [FEE_KEY]: String(Math.round(Number(e.target.value) * 10) / 1000),
+                }))
+              }
+              className="w-full accent-[#FF5428]"
             />
-            <span className="font-bold text-slate-900 font-mono w-16">
-              {escrowDelay}h
-            </span>
+            <div className="flex justify-between text-xs text-slate-400 mt-1">
+              <span>0%</span>
+              <span>20%</span>
+            </div>
+            <div className="mt-4 bg-slate-50 rounded-xl p-4 text-sm">
+              <p className="font-semibold text-slate-700 mb-2">
+                Ví dụ đơn có tiền thuê 1.000.000₫:
+              </p>
+              <div className="space-y-1 text-slate-500">
+                <div className="flex justify-between">
+                  <span>Tiền thuê (chủ đồ nhận)</span>
+                  <span className="font-mono">1.000.000₫</span>
+                </div>
+                <div className="flex justify-between text-[#FF5428]">
+                  <span>Phí dịch vụ người thuê trả thêm ({feePct}%)</span>
+                  <span className="font-mono">
+                    {fmt(Math.round((1000000 * feePct) / 100))}
+                  </span>
+                </div>
+                <div className="flex justify-between font-semibold border-t border-slate-200 pt-1 mt-1 text-slate-900">
+                  <span>Người thuê trả (chưa tính cọc, phí giao)</span>
+                  <span className="font-mono">
+                    {fmt(Math.round(1000000 * (1 + feePct / 100)))}
+                  </span>
+                </div>
+              </div>
+              <p className="text-xs text-slate-400 mt-2">
+                Áp dụng cho đơn đặt mới, đơn cũ giữ nguyên phí đã tính.
+              </p>
+            </div>
           </div>
-          <p className="text-xs text-slate-400 mt-2">
-            Sau khi Owner xác nhận nhận đồ, hệ thống tự động giải ngân sau{" "}
-            {escrowDelay} giờ nếu không có khiếu nại.
-          </p>
-        </div>
+        )}
 
-        <div>
-          <h3 className="font-bold text-slate-900 mb-4 pb-3 border-b border-slate-100">
-            Bảo mật tài khoản Admin
-          </h3>
-          <div className="grid grid-cols-2 gap-4">
-            <div>
-              <label className="text-xs font-bold text-slate-400 uppercase tracking-wide block mb-2">
-                Số lần đăng nhập sai tối đa
-              </label>
-              <input
-                type="number"
-                min={3}
-                max={10}
-                value={maxAttempts}
-                onChange={(e) => setMaxAttempts(Number(e.target.value))}
-                className="w-full border border-slate-200 rounded-xl px-4 py-2.5 text-sm outline-none focus:border-[#FF5428]"
-              />
-            </div>
-            <div>
-              <label className="text-xs font-bold text-slate-400 uppercase tracking-wide block mb-2">
-                Email nhận cảnh báo
-              </label>
-              <input
-                type="email"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                className="w-full border border-slate-200 rounded-xl px-4 py-2.5 text-sm outline-none focus:border-[#FF5428]"
-              />
+        {others.length > 0 && (
+          <div>
+            <h3 className="font-bold text-slate-900 mb-4 pb-3 border-b border-slate-100">
+              Quy định đơn thuê
+            </h3>
+            <div className="grid sm:grid-cols-2 gap-4">
+              {others.map((r) => (
+                <div key={r.key}>
+                  <label className="text-xs font-bold text-slate-500 block mb-1">
+                    {SETTING_LABELS[r.key] ?? r.key}
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={draft[r.key] ?? ""}
+                    onChange={(e) =>
+                      setDraft((d) => ({ ...d, [r.key]: e.target.value }))
+                    }
+                    className={`w-full border rounded-xl px-4 py-2.5 text-sm outline-none focus:border-[#FF5428] ${(draft[r.key] ?? "") !== (r.value ?? "") ? "border-amber-300 bg-amber-50/40" : "border-slate-200"}`}
+                  />
+                  {r.description && (
+                    <p className="text-[11px] text-slate-400 mt-1">
+                      {r.description}
+                    </p>
+                  )}
+                </div>
+              ))}
             </div>
           </div>
-        </div>
+        )}
 
         <button
           type="submit"
-          disabled={saving}
+          disabled={saving || !changed.length}
           className="w-full bg-[#0F172A] hover:bg-[#1E293B] text-white py-3 rounded-xl font-semibold text-sm transition-colors flex items-center justify-center gap-2 disabled:opacity-40"
         >
-          {saving && <Spinner />} Lưu cài đặt
+          {saving && <Spinner />}{" "}
+          {changed.length ? `Lưu ${changed.length} thay đổi` : "Chưa có thay đổi"}
         </button>
       </form>
     </div>
@@ -1822,6 +1952,8 @@ export default function AdminApp({
   const [rentals, setRentals] = useState<Rental[]>([]);
   const [kycApps, setKycApps] = useState<KYCApplication[]>([]);
   const [disputes, setDisputes] = useState<Dispute[]>([]);
+  const [stats, setStats] = useState<AdminStats | null>(null);
+  const [statsError, setStatsError] = useState("");
   const toastId = { current: 0 };
   const nav = useNavigate();
   function loadAll() {
@@ -1830,10 +1962,24 @@ export default function AdminApp({
     api.admin.rentals().then(setRentals);
     api.admin.kyc().then(setKycApps);
     api.admin.disputes().then(setDisputes);
+    rentalOpsApi
+      .adminStats()
+      .then((st) => {
+        setStats(st);
+        setStatsError("");
+      })
+      .catch((e) => setStatsError("Không tải được số liệu: " + e.message));
   }
+  const badges: Badges = {
+    kyc: kycApps.filter((k) => k.status === "pending").length,
+    products: items.filter((i) => i.status === "pending_review").length,
+    disputes: disputes.filter((d) => d.status === "open").length,
+  };
   useEffect(() => {
     loadAll();
   }, []);
+  // Tự cập nhật 20 giây một lần khi tab đang mở (đơn mới, KYC, tranh chấp, số liệu) - không cần F5
+  useLiveRefresh(loadAll, 20000, []);
 
   function toast(message: string, type: Toast["type"] = "success") {
     const id = ++toastId.current;
@@ -1911,13 +2057,17 @@ export default function AdminApp({
       title: "Giao dịch & Luồng tiền",
       sub: "Theo dõi Escrow và giải ngân",
     },
+    "/admin/transfers": {
+      title: "Chuyển tiền",
+      sub: "Giải ngân cho chủ đồ và hoàn tiền cho người thuê",
+    },
     "/admin/disputes": {
       title: "Xử lý tranh chấp",
       sub: "Phân xử và hoàn cọc",
     },
     "/admin/settings": {
       title: "Cài đặt",
-      sub: "Cấu hình phí dịch vụ và bảo mật",
+      sub: "Phí dịch vụ và quy định đơn thuê (lưu vào hệ thống)",
     },
   };
 
@@ -1933,6 +2083,7 @@ export default function AdminApp({
         }}
         collapsed={collapsed}
         onToggle={() => setCollapsed((v) => !v)}
+        badges={badges}
       />
 
       <Routes>
@@ -1952,8 +2103,11 @@ export default function AdminApp({
                     <Dashboard
                       rentals={rentals}
                       users={users}
+                      items={items}
                       kycApps={kycApps}
                       disputes={disputes}
+                      stats={stats}
+                      statsError={statsError}
                     />
                   )}
                   {path === "/admin/kyc" && (
@@ -1979,8 +2133,9 @@ export default function AdminApp({
                     />
                   )}
                   {path === "/admin/transactions" && (
-                    <Transactions rentals={rentals} />
+                    <Transactions rentals={rentals} stats={stats} />
                   )}
+                  {path === "/admin/transfers" && <AdminTransfersPanel />}
                   {path === "/admin/disputes" && (
                     <DisputeMgmt
                       disputes={disputes}

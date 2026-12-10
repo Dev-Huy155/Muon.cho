@@ -10,6 +10,6 @@ public class ResetPasswordRequest {
     private String email;
     @NotBlank
     private String otp;
-    @NotBlank @Size(min = 6, message = "Mật khẩu phải có ít nhất 6 ký tự")
+    @NotBlank @Size(min = 6, max = 100, message = "Mật khẩu phải có từ 6 đến 100 ký tự")
     private String newPassword;
 }

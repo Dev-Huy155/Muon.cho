@@ -1,7 +1,7 @@
-import { useState, useEffect, useRef, useCallback } from "react"
-import { api, tokenStore, ApiError, imgUrl } from "./api1"
+import { useState, useEffect, useRef, useCallback, useMemo } from "react"
+import { api, tokenStore, ApiError, imgUrl, type ChatAttachment } from "./api1"
 import { getGoogleAccessToken, getFacebookAccessToken } from "./Social"
-import { Routes, Route, useNavigate, Navigate } from "react-router-dom"
+import { Routes, Route, useNavigate, Navigate, useLocation } from "react-router-dom"
 import {
   AreaChart,
   Area,
@@ -14,8 +14,29 @@ import {
   Bar,
 } from "recharts"
 import AdminApp from "./AdminApp1"
+import { useLiveRefresh } from "./live"
 import { CartScreen, ShopScreen, OrderExtras } from "./CommerceScreens"
 import { ExchangeScreen } from "./ExchangeScreens"
+import { SepayQrPayment } from "./SepayQrPayment"
+import { EvidenceModal, RentalEvidence } from "./RentalOps"
+import { CancelInfo, CancelRentalDialog, ConfirmDialog, type CancelMode } from "./Dialogs"
+import {
+  VariantEditor,
+  VariantPicker,
+  isMulti,
+  remainingInRange,
+  remainingMap,
+  unitOf,
+  useItemCalendar,
+  validateVariantForm,
+  variantFormFrom,
+  variantPayload,
+  variantText,
+  PickBadge,
+  type RentPick,
+  type VariantForm,
+} from "./Variants"
+import type { ItemCalendar, RefundBankInfo, WalletSummary } from "./api1"
 import {
   fmt,
   daysBetween,
@@ -35,7 +56,7 @@ import {
   EVENT_TYPES,
   AI_MAP,
   PAYMENT_METHODS,
-  BOOKED_DAYS,
+
   STATUS_LABELS,
   type User,
   type Item,
@@ -49,6 +70,17 @@ import {
   type RentalStatus,
   type ItemStatus,
 } from "./data"
+import {
+  Button,
+  Card,
+  EmptyState,
+  Input,
+  Lightbox,
+  Select,
+  Skeleton,
+  Textarea,
+  type LightboxImage,
+} from "./ui"
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // SHARED ATOMS
@@ -238,6 +270,14 @@ function ToastContainer({
 // TERMS MODAL
 // ═══════════════════════════════════════════════════════════════════════════════
 function TermsModal({ open, onClose }: { open: boolean; onClose: () => void }) {
+  // Số liệu lấy từ Cài đặt admin để điều khoản luôn khớp với cách hệ thống xử lý
+  const st = usePublicSettings()
+  const lateHours = settingNum(st, "late_cancel_hours")
+  const lateFee = settingNum(st, "late_cancel_fee_pct", 0, 100)
+  const noShowFee = settingNum(st, "no_show_fee_pct", 0, 100)
+  const payoutDays = settingNum(st, "payout_delay_days")
+  const payMinutes = settingNum(st, "payment_timeout_minutes")
+  const fee = feePct(settingNum(st, "service_fee_rate", 0, 1))
   return (
     <Modal open={open} onClose={onClose} wide>
       <div className="p-8">
@@ -248,22 +288,26 @@ function TermsModal({ open, onClose }: { open: boolean; onClose: () => void }) {
           {[
             {
               title: "1. Trách nhiệm bồi thường",
-              body: "Người thuê chịu hoàn toàn trách nhiệm đối với mọi hư hỏng, mất mát xảy ra trong thời gian thuê. Mức bồi thường do hai bên thỏa thuận hoặc Admin quyết định trong trường hợp tranh chấp.",
+              body: "Người thuê chịu trách nhiệm đối với mọi hư hỏng, mất mát xảy ra trong thời gian thuê. Mức bồi thường do hai bên thỏa thuận hoặc Admin quyết định khi có tranh chấp.",
             },
             {
-              title: "2. Phí phạt trễ hạn",
-              body: "Trả trễ mỗi ngày sẽ bị tính thêm 1,5× giá thuê/ngày. Sau 3 ngày trễ không liên hệ, nền tảng có quyền giữ toàn bộ tiền cọc và báo cáo vi phạm.",
+              title: "2. Thanh toán & phí dịch vụ",
+              body: `Người thuê trả tiền thuê, tiền cọc và phí dịch vụ ${fee} tính trên tiền thuê (không tính trên tiền cọc và phí giao hàng). Đơn không được thanh toán trong ${payMinutes} phút sẽ tự động hủy.`,
             },
             {
-              title: "3. Chính sách hoàn cọc",
-              body: "Tiền cọc được giải ngân trong vòng 24–48 giờ sau khi Chủ sở hữu xác nhận đã nhận lại đồ nguyên vẹn. Nếu có tranh chấp, Admin sẽ can thiệp và quyết định tỷ lệ hoàn cọc.",
+              title: "3. Hủy đơn",
+              body: `Đơn chưa thanh toán được hủy miễn phí. Đơn đã thanh toán: hủy sớm hơn ${lateHours} giờ trước ngày nhận được hoàn toàn bộ; hủy trong vòng ${lateHours} giờ trước ngày nhận sẽ mất ${lateFee}% tiền thuê cho chủ đồ. Nếu không đến nhận đồ, người thuê mất ${noShowFee}% tiền thuê, phần còn lại được hoàn.`,
             },
             {
-              title: "4. Cơ chế giữ tiền (Escrow)",
-              body: "Tiền thanh toán không chuyển trực tiếp cho Chủ sở hữu. Nền tảng giữ tiền qua cơ chế Escrow cho đến khi Người thuê xác nhận đã nhận đồ, sau đó giải ngân cho Chủ trong 24–48h.",
+              title: "4. Trả đồ, trả trễ & hoàn cọc",
+              body: `Sau khi nhận lại đồ, chủ đồ có ${OWNER_CLAIM_DAYS} ngày để yêu cầu khấu trừ cọc (trả trễ, hư hỏng, thiếu phụ kiện) kèm ảnh bằng chứng. Người thuê có ${RENTER_RESPOND_HOURS} giờ để đồng ý hoặc phản đối; nếu phản đối, Admin sẽ phân xử tỷ lệ hoàn cọc. Quá ${OWNER_CLAIM_DAYS} ngày không có yêu cầu, cọc được hoàn 100%.`,
             },
             {
-              title: "5. Phạm vi thuê",
+              title: "5. Cơ chế giữ tiền (Escrow)",
+              body: `Tiền thanh toán không chuyển trực tiếp cho chủ đồ. Nền tảng giữ tiền cho đến khi giao dịch hoàn tất; tiền thuê được giải ngân cho chủ đồ dự kiến ${payoutDays} ngày sau ngày kết thúc thuê.`,
+            },
+            {
+              title: "6. Phạm vi thuê",
               body: "Nền tảng chỉ hỗ trợ giao nhận trong cùng thành phố/khu vực. Hiện chưa hỗ trợ thuê liên tỉnh.",
             },
           ].map((s) => (
@@ -314,63 +358,76 @@ function NotifBell({
     <div ref={ref} className="relative">
       <button
         onClick={() => setOpen((v) => !v)}
-        className={`relative w-9 h-9 rounded-full flex items-center justify-center transition-colors ${
+        aria-label="Thông báo"
+        className={`relative w-10 h-10 rounded-full flex items-center justify-center border transition-colors ${
           dark
-            ? "bg-white/10 text-white hover:bg-white/20"
-            : "bg-[#F5F5F5] text-[#4A4A4A] hover:bg-[#EBEBEB]"
+            ? "bg-white/10 border-white/10 text-white hover:bg-white/20"
+            : open
+              ? "bg-[#FFF3EC] border-[#FFD2C0] text-[#E8451D]"
+              : "bg-white border-[#F1E4DC] text-[#55525F] hover:text-[#E8451D] hover:border-[#FFD2C0]"
         }`}
       >
-        <svg
-          className="w-4 h-4"
-          fill="none"
-          stroke="currentColor"
-          viewBox="0 0 24 24"
-        >
-          <path
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            strokeWidth={2}
-            d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9"
-          />
-        </svg>
+        <Icon name="bell" size={18} />
         {unreadCount > 0 && (
-          <span className="absolute -top-0.5 -right-0.5 w-4 h-4 bg-[#FF5428] text-white text-[9px] rounded-full flex items-center justify-center font-mono">
-            {unreadCount}
+          <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 bg-[#FF5428] text-white text-[10px] font-bold rounded-full flex items-center justify-center ring-2 ring-white">
+            {unreadCount > 99 ? "99+" : unreadCount}
           </span>
         )}
       </button>
       {open && (
-        <div className="absolute right-0 top-11 w-72 bg-white rounded-2xl shadow-xl border border-[#EBEBEB] z-50 overflow-hidden">
-          <div className="px-4 py-3 border-b border-[#EBEBEB] flex justify-between items-center">
-            <span className="font-semibold text-sm text-[#1A1A1A]">
-              Thông báo
+        <div className="absolute right-0 top-12 w-80 bg-white rounded-2xl shadow-[0_20px_50px_rgba(120,60,30,0.16)] border border-[#F1E4DC] z-50 overflow-hidden">
+          <div className="px-4 py-3 border-b border-[#F1E4DC] flex justify-between items-center">
+            <span className="font-bold text-[15px] text-[#1D1B26]">
+              Thông báo {unreadCount > 0 && <span className="ml-1 text-xs font-semibold text-[#E8451D]">({unreadCount} mới)</span>}
             </span>
             <button
               onClick={onNotifClick}
-              className="text-xs text-[#FF5428] hover:underline"
+              className="text-xs font-semibold text-[#E8451D] hover:underline"
             >
               Đánh dấu đã đọc
             </button>
           </div>
-          <div className="max-h-60 overflow-y-auto divide-y divide-[#EBEBEB]">
+          <div className="max-h-80 overflow-y-auto">
             {notifs.length === 0 ? (
-              <p className="p-4 text-center text-sm text-[#737373]">
-                Không có thông báo
-              </p>
+              <div className="p-6 text-center text-sm text-[#8A8693]">
+                <span className="mx-auto mb-2 flex h-12 w-12 items-center justify-center rounded-2xl bg-[#FFF3EC] text-[#FF5428]">
+                  <Icon name="bell" size={22} />
+                </span>
+                Chưa có thông báo nào
+              </div>
             ) : (
-              notifs.slice(0, 8).map((n, i) => (
-                <div
-                  key={i}
-                  className={`px-4 py-3 text-sm ${
-                    n.read ? "text-[#737373]" : "text-[#1A1A1A] font-medium"
-                  }`}
-                >
-                  <p>{n.message}</p>
-                  <p className="text-xs text-[#737373] mt-0.5 font-mono">
-                    {n.time}
-                  </p>
-                </div>
-              ))
+              notifs.slice(0, 12).map((n, i) => {
+                const m = n.message.toLowerCase()
+                const icon: IconName = m.includes("giải ngân") || m.includes("hoàn") || m.includes("tiền") || m.includes("chuyển khoản")
+                  ? "wallet"
+                  : m.includes("hợp đồng") || m.includes("giao dịch")
+                    ? "shield"
+                    : m.includes("trả đồ") || m.includes("nhận đồ") || m.includes("giao đồ")
+                      ? "box"
+                      : m.includes("đơn")
+                        ? "clipboard"
+                        : m.includes("tin nhắn")
+                          ? "message"
+                          : "bell"
+                const tone = icon === "wallet" ? "ic-green" : icon === "shield" ? "ic-purple" : icon === "box" ? "ic-blue" : "ic-orange"
+                return (
+                  <div
+                    key={i}
+                    className={`flex gap-3 px-4 py-3 text-sm border-b border-[#F7EFEA] last:border-0 ${
+                      n.read ? "text-[#8A8693]" : "text-[#1D1B26] bg-[#FFFAF7]"
+                    }`}
+                  >
+                    <span className={`mt-0.5 flex h-9 w-9 flex-none items-center justify-center rounded-xl ${tone}`}>
+                      <Icon name={icon} size={17} />
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <p className={n.read ? "" : "font-medium"}>{n.message}</p>
+                      <p className="text-xs text-[#8A8693] mt-0.5">{n.time}</p>
+                    </div>
+                    {!n.read && <span className="mt-2 h-2 w-2 flex-none rounded-full bg-[#FF5428]" />}
+                  </div>
+                )
+              })
             )}
           </div>
         </div>
@@ -382,6 +439,115 @@ function NotifBell({
 // ═══════════════════════════════════════════════════════════════════════════════
 // RENTER NAVBAR — white, clean, marketplace feel
 // ═══════════════════════════════════════════════════════════════════════════════
+// ─── Bộ biểu tượng nét mảnh dùng chung (thay emoji) ───────────────────────────
+type IconName =
+  | "user" | "bell" | "clipboard" | "box" | "star" | "settings" | "logout" | "heart"
+  | "message" | "wallet" | "cart" | "search" | "phone" | "pin" | "mail" | "building"
+  | "shield" | "bolt" | "calendar" | "chart" | "plus" | "check" | "clock" | "arrow"
+  | "bag" | "store" | "swap" | "play" | "grid" | "eye" | "inbox" | "home" | "id"
+const ICON_PATHS: Record<IconName, string> = {
+  user: "M20 21a8 8 0 0 0-16 0M12 13a5 5 0 1 0 0-10 5 5 0 0 0 0 10z",
+  bell: "M6 8a6 6 0 1 1 12 0c0 7 3 9 3 9H3s3-2 3-9M10.3 21a1.94 1.94 0 0 0 3.4 0",
+  clipboard: "M9 4h6a1 1 0 0 1 1 1v1H8V5a1 1 0 0 1 1-1zM8 6H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-2M8 12h8M8 16h5",
+  box: "M21 8 12 3 3 8v8l9 5 9-5zM3 8l9 5 9-5M12 13v8",
+  star: "m12 3 2.8 5.7 6.2.9-4.5 4.4 1 6.2L12 17.3 6.5 20.2l1-6.2L3 9.6l6.2-.9z",
+  settings: "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z",
+  logout: "M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9",
+  heart: "M19.5 13.6 12 21l-7.5-7.4A5 5 0 1 1 12 6.5a5 5 0 1 1 7.5 7.1z",
+  message: "M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z",
+  wallet: "M3 7a2 2 0 0 1 2-2h13v4M3 7v11a2 2 0 0 0 2 2h15V9H5a2 2 0 0 1-2-2zM16 14h.01",
+  cart: "M3 4h2l2.4 11.2a1 1 0 0 0 1 .8h9.2a1 1 0 0 0 1-.8L20 8H6M9 20h.01M17 20h.01",
+  search: "M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14zM21 21l-4.3-4.3",
+  phone: "M22 16.9v3a2 2 0 0 1-2.2 2 19.8 19.8 0 0 1-8.6-3.1 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.1 4.2 2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7c.1.9.4 1.8.7 2.7a2 2 0 0 1-.5 2.1L8 9.8a16 16 0 0 0 6 6l1.3-1.3a2 2 0 0 1 2.1-.4c.9.3 1.8.6 2.7.7a2 2 0 0 1 1.7 2z",
+  pin: "M12 22s7-6.1 7-12a7 7 0 1 0-14 0c0 5.9 7 12 7 12zM12 12.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z",
+  mail: "M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zM3 7l9 6 9-6",
+  building: "M4 21V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v16M16 9h2a2 2 0 0 1 2 2v10M2 21h20M8 7h4M8 11h4M8 15h4",
+  shield: "M12 22s8-3.5 8-10V5l-8-3-8 3v7c0 6.5 8 10 8 10zM9 12l2 2 4-4",
+  bolt: "M13 2 4 14h7l-1 8 9-12h-7z",
+  calendar: "M7 3v3M17 3v3M4 8h16M5 5h14a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1z",
+  chart: "M3 3v18h18M7 15l4-4 3 3 5-6",
+  plus: "M12 5v14M5 12h14",
+  check: "M20 6 9 17l-5-5",
+  clock: "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20zM12 6v6l4 2",
+  arrow: "M5 12h14M13 6l6 6-6 6",
+  bag: "M6 7h12l1 13a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1zM9 7V6a3 3 0 0 1 6 0v1",
+  store: "M3 9 4.5 4h15L21 9M3 9v11h18V9M3 9h18M9 20v-6h6v6",
+  swap: "M7 7h13l-4-4M17 17H4l4 4",
+  play: "M8 5v14l11-7z",
+  grid: "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z",
+  eye: "M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12zM12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z",
+  inbox: "M22 12h-6l-2 3h-4l-2-3H2M5.5 5h13l3.5 7v6a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-6z",
+  home: "M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z",
+  id: "M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zM9 11a2 2 0 1 0 0-4 2 2 0 0 0 0 4zM5.5 16a3.5 3.5 0 0 1 7 0M15 9h3M15 13h3",
+}
+function Icon({ name, size = 18, className = "", stroke = 1.9 }: { name: IconName; size?: number; className?: string; stroke?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={stroke} strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+      <path d={ICON_PATHS[name]} />
+    </svg>
+  )
+}
+
+function Logo() {
+  return (
+    <span className="mc-logo">
+      <span className="mc-logo-mark">
+        <Icon name="bag" size={19} stroke={2.2} />
+      </span>
+      <span className="mc-logo-text">
+        MƯỢN<b>.CHỢ</b>
+      </span>
+    </span>
+  )
+}
+
+function Avatar({ user, size = 36 }: { user: Pick<User, "name" | "avatar">; size?: number }) {
+  const letter = (user.avatar || user.name || "?").trim().charAt(0).toUpperCase()
+  return (
+    <span className="mc-avatar" style={{ width: size, height: size, fontSize: Math.round(size * 0.42) }}>
+      {letter}
+    </span>
+  )
+}
+
+function HeaderSearch({ onSearch }: { onSearch: (q: string) => void }) {
+  const [q, setQ] = useState("")
+  return (
+    <form
+      className="mc-header-search hidden xl:flex w-full max-w-[300px]"
+      onSubmit={(e) => {
+        e.preventDefault()
+        onSearch(q.trim())
+      }}
+    >
+      <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Tìm sản phẩm, dịp sự kiện..." aria-label="Tìm sản phẩm" />
+      <button type="submit" aria-label="Tìm">
+        <Icon name="search" size={16} stroke={2.3} />
+      </button>
+    </form>
+  )
+}
+
+function IconBtn({ icon, title, onClick, count, active }: { icon: IconName; title: string; onClick: () => void; count?: number; active?: boolean }) {
+  return (
+    <button
+      onClick={onClick}
+      title={title}
+      aria-label={title}
+      className={`relative flex shrink-0 items-center justify-center w-10 h-10 rounded-full border transition-colors ${
+        active ? "bg-[#FFF3EC] border-[#FFD2C0] text-[#E8451D]" : "bg-white border-[#F1E4DC] text-[#55525F] hover:text-[#E8451D] hover:border-[#FFD2C0]"
+      }`}
+    >
+      <Icon name={icon} size={18} />
+      {count != null && count > 0 && (
+        <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 bg-[#FF5428] text-white text-[10px] font-bold rounded-full flex items-center justify-center ring-2 ring-white">
+          {count > 99 ? "99+" : count}
+        </span>
+      )}
+    </button>
+  )
+}
+
 type RenterNavbarProps = {
   user: User | null;
   screen: Screen;
@@ -394,6 +560,7 @@ type RenterNavbarProps = {
   notifs: { message: string; read: boolean; time: string }[];
   favorites: number[]
   cartCount?: number
+  onSearch?: (q: string) => void
 }
 function RenterNavbar({
   user,
@@ -407,6 +574,7 @@ function RenterNavbar({
   notifs,
   favorites,
   cartCount = 0,
+  onSearch,
 }: RenterNavbarProps) {
   const [menuOpen, setMenuOpen] = useState(false)
   const [mobileOpen, setMobileOpen] = useState(false)
@@ -429,45 +597,40 @@ function RenterNavbar({
 
   return (
     <nav className="market-navbar sticky top-0 z-40 bg-white/95 border-b border-[#E7EEF2] shadow-sm backdrop-blur">
-      <div className="max-w-7xl mx-auto px-5 flex items-center justify-between gap-4">
+      <div className="max-w-7xl mx-auto px-5 flex items-center justify-between gap-3">
         {/* Logo */}
         <button
           onClick={() => setScreen("home")}
           className="flex items-center gap-2.5 shrink-0"
+          aria-label="Trang chủ Mượn.Chợ"
         >
-          <span className="text-[#071C24] text-[26px] font-display font-extrabold tracking-tight">
-            MƯỢN<span className="text-[#FF5428]">.CHỢ</span>
-          </span>
+          <Logo />
         </button>
 
         {/* Desktop links */}
         {
-          <div className="hidden md:flex items-center gap-1 flex-1 ml-6">
-            {links.map(([s, l]) => (
+          <div className="hidden md:flex items-center gap-1 ml-4">
+            {[...links, ["inbox", "Tin nhắn"] as [Screen, string]].map(([s, l]) => (
               <button
                 key={s}
                 onClick={() => setScreen(s)}
-                className={`px-3.5 py-2 rounded-xl text-sm font-medium transition-all ${
+                className={`mc-nav-pill whitespace-nowrap px-3 xl:px-3.5 py-2 text-sm font-medium transition-all ${
                   screen === s
-                    ? "bg-[#FFF3EE] text-[#E8451D]"
-                    : "text-[#405A67] hover:text-[#E8451D] hover:bg-[#FFF8F5]"
+                    ? "is-active"
+                    : "text-[#55525F] hover:text-[#E8451D] hover:bg-[#FFF3EC]"
                 }`}
               >
                 {l}
               </button>
             ))}
-            <button
-              onClick={() => setScreen("inbox")}
-              className={`px-3.5 py-2 rounded-xl text-sm font-medium transition-all ${
-                screen === "inbox"
-                  ? "bg-[#FFF3EE] text-[#E8451D]"
-                  : "text-[#405A67] hover:text-[#E8451D] hover:bg-[#FFF8F5]"
-              }`}
-            >
-              Tin nhắn
-            </button>
           </div>
         }
+
+        {onSearch && (
+          <div className="flex-1 flex justify-center">
+            <HeaderSearch onSearch={onSearch} />
+          </div>
+        )}
 
         {/* Right side */}
         <div className="flex items-center gap-2 ml-auto">
@@ -476,46 +639,21 @@ function RenterNavbar({
               {/* "Cho thuê đồ" CTA */}
               <button
                 onClick={onBecomeOwner}
-                className="hidden sm:flex items-center gap-1.5 bg-[#FF5428] hover:bg-[#E8451D] text-white text-sm font-semibold px-4 py-2 rounded-full transition-all shadow-sm hover:shadow"
+                title="Cho thuê đồ của bạn"
+                className="hidden sm:flex items-center gap-1.5 bg-[#FF5428] hover:bg-[#E8451D] text-white text-sm font-semibold px-4 h-10 rounded-full transition-all shadow-[0_8px_18px_rgba(255,84,40,0.25)] shrink-0"
               >
-                <span className="text-base leading-none">+</span> Cho thuê đồ
-                của bạn
+                <Icon name="plus" size={16} stroke={2.4} />
+                <span className="hidden xl:inline">Cho thuê đồ</span>
               </button>
 
-              {/* Trao đổi */}
-              <button
-                onClick={() => setScreen("exchange")}
-                title="Trao đổi đồ"
-                className="flex items-center justify-center w-9 h-9 rounded-full bg-[#F5F5F5] hover:bg-[#EBEBEB] transition-colors text-sm"
-              >
-                🔄
-              </button>
-
-              {/* Giỏ hàng */}
-              <button
-                onClick={() => setScreen("cart")}
-                title="Giỏ hàng"
-                className="relative flex items-center justify-center w-9 h-9 rounded-full bg-[#F5F5F5] hover:bg-[#EBEBEB] transition-colors text-sm"
-              >
-                🛒
-                {cartCount > 0 && (
-                  <span className="absolute -top-0.5 -right-0.5 min-w-4 h-4 px-1 bg-[#FF5428] text-white text-[9px] rounded-full flex items-center justify-center font-mono">
-                    {cartCount}
-                  </span>
-                )}
-              </button>
-
-              {/* Favorites */}
+              <span className="hidden sm:inline-flex">
+                <IconBtn icon="swap" title="Trao đổi đồ" onClick={() => setScreen("exchange")} active={screen === "exchange"} />
+              </span>
+              <IconBtn icon="cart" title="Giỏ hàng" onClick={() => setScreen("cart")} count={cartCount} active={screen === "cart"} />
               {favorites.length > 0 && (
-                <button
-                  onClick={() => setScreen("account")}
-                  className="relative hidden sm:flex items-center justify-center w-9 h-9 rounded-full bg-[#F5F5F5] hover:bg-[#EBEBEB] transition-colors text-[#FF5428] text-sm"
-                >
-                  ♥
-                  <span className="absolute -top-0.5 -right-0.5 w-4 h-4 bg-[#FF5428] text-white text-[9px] rounded-full flex items-center justify-center font-mono">
-                    {favorites.length}
-                  </span>
-                </button>
+                <span className="hidden sm:inline-flex">
+                  <IconBtn icon="heart" title="Sản phẩm yêu thích" onClick={() => setScreen("account")} count={favorites.length} />
+                </span>
               )}
 
               {/* Notification bell */}
@@ -531,12 +669,7 @@ function RenterNavbar({
                   onClick={() => setMenuOpen((v) => !v)}
                   className="flex items-center gap-2 hover:opacity-80 transition-opacity"
                 >
-                  <div className="w-8 h-8 rounded-full bg-[#FFF3EE] flex items-center justify-center text-[#FF5428] text-sm font-bold ring-2 ring-[#FF5428]/20">
-                    {user.avatar}
-                  </div>
-                  <span className="text-sm text-[#1A1A1A] font-medium hidden md:inline max-w-[90px] truncate">
-                    {user.name}
-                  </span>
+                  <Avatar user={user} size={36} />
                 </button>
                 {menuOpen && (
                   <div
@@ -583,15 +716,15 @@ function RenterNavbar({
             <>
               <button
                 onClick={onAuthClick}
-                className="text-sm text-[#405A67] hover:text-[#E8451D] transition-colors font-medium"
+                className="whitespace-nowrap bg-[#FF5428] text-white text-sm px-5 h-10 rounded-full hover:bg-[#E8451D] transition-colors font-semibold shadow-[0_8px_18px_rgba(255,84,40,0.25)]"
               >
-                Đăng nhập
+                Đăng ký
               </button>
               <button
                 onClick={onAuthClick}
-                className="bg-[#FF5428] text-white text-sm px-5 py-2.5 rounded-full hover:bg-[#E8451D] transition-colors font-semibold shadow-sm"
+                className="hidden sm:flex whitespace-nowrap items-center gap-1.5 text-sm text-[#1D1B26] h-10 px-4 rounded-full border border-[#F1E4DC] bg-white hover:border-[#FFC3AD] hover:text-[#E8451D] transition-colors font-semibold"
               >
-                Đăng ký
+                <Icon name="user" size={15} /> Đăng nhập
               </button>
             </>
           )}
@@ -653,6 +786,19 @@ function RenterNavbar({
                 }`}
               >
                 💬 Tin nhắn
+              </button>
+              <button
+                onClick={() => {
+                  setScreen("exchange")
+                  setMobileOpen(false)
+                }}
+                className={`text-left py-2.5 px-3 rounded-xl text-sm font-medium ${
+                  screen === "exchange"
+                    ? "bg-[#FFF3EE] text-[#FF5428]"
+                    : "text-[#1A1A1A] hover:bg-[#F5F5F5]"
+                }`}
+              >
+                🔄 Trao đổi đồ
               </button>
               <button
                 onClick={() => {
@@ -728,39 +874,33 @@ function OwnerNavbar({
   const ownerLinks: [Screen, string][] = [
     ["owner_products", "Sản phẩm"],
     ["owner_orders", "Đơn đến"],
-    ["owner_payouts", "Giải ngân"],
+    ["owner_payouts", "Ví & giải ngân"],
     ["owner_account", "Tài khoản"],
   ]
 
   return (
-    <nav className="sticky top-0 z-40 bg-[#092B32] border-b border-white/10">
-      <div
-        className="max-w-7xl mx-auto px-5 flex items-center justify-between gap-4"
-        style={{ height: 60 }}
-      >
+    <nav className="mc-navbar sticky top-0 z-40 bg-white border-b border-[#F1E4DC]">
+      <div className="max-w-7xl mx-auto px-5 flex items-center justify-between gap-3 min-h-[72px]">
         {/* Logo + mode badge */}
         <button
           onClick={() => setScreen("owner_products")}
           className="flex items-center gap-2.5 shrink-0"
+          aria-label="Trang chủ đồ"
         >
-          <span className="text-white text-2xl font-display font-extrabold tracking-tight">
-            MƯỢN<span className="text-[#FF704B]">.CHỢ</span>
-          </span>
-          <span className="text-[10px] font-mono bg-[#FF5428] text-white px-2 py-0.5 rounded-full uppercase tracking-wide">
-            Chủ đồ
-          </span>
+          <Logo />
+          <span className="mc-role-pill">Chủ đồ</span>
         </button>
 
         {/* Desktop links */}
-        <div className="hidden md:flex items-center gap-1 flex-1 ml-6">
+        <div className="hidden md:flex items-center gap-1 flex-1 ml-4">
           {ownerLinks.map(([s, l]) => (
             <button
               key={s}
               onClick={() => setScreen(s)}
-              className={`px-3.5 py-1.5 rounded-lg text-sm font-medium transition-all ${
+              className={`mc-nav-pill whitespace-nowrap px-3.5 py-2 text-sm font-medium transition-all ${
                 screen === s
-                  ? "bg-white/15 text-white"
-                  : "text-white/60 hover:text-white hover:bg-white/10"
+                  ? "is-active"
+                  : "text-[#55525F] hover:text-[#E8451D] hover:bg-[#FFF3EC]"
               }`}
             >
               {l}
@@ -773,17 +913,15 @@ function OwnerNavbar({
           {/* Back to renter */}
           <button
             onClick={onBackToRenter}
-            className="hidden sm:flex items-center gap-1.5 text-white/70 hover:text-white border border-white/20 hover:border-white/40 text-sm font-medium px-4 py-2 rounded-full transition-all"
+            className="hidden sm:flex whitespace-nowrap items-center gap-2 h-10 text-[#1D1B26] bg-white border border-[#F1E4DC] hover:border-[#FFC3AD] hover:text-[#E8451D] text-sm font-semibold px-4 rounded-full transition-all"
           >
-            ← Trang thuê đồ
+            <Icon name="swap" size={16} /> Chế độ thuê đồ
           </button>
 
-          {/* Notif bell (dark variant) */}
           <NotifBell
             unreadCount={unreadCount}
             notifs={notifs}
             onNotifClick={onNotifClick}
-            dark
           />
 
           {/* Avatar + dropdown */}
@@ -791,13 +929,9 @@ function OwnerNavbar({
             <button
               onClick={() => setMenuOpen((v) => !v)}
               className="flex items-center gap-2 hover:opacity-80 transition-opacity"
+              aria-label="Menu tài khoản"
             >
-              <div className="w-8 h-8 rounded-full bg-[#FF5428]/30 flex items-center justify-center text-white text-sm font-bold ring-2 ring-[#FF5428]/50">
-                {user.avatar}
-              </div>
-              <span className="text-sm text-white font-medium hidden md:inline max-w-[90px] truncate">
-                {user.name}
-              </span>
+              <Avatar user={user} size={36} />
             </button>
             {menuOpen && (
               <div
@@ -852,17 +986,17 @@ function OwnerNavbar({
             onClick={() => setMobileOpen((v) => !v)}
           >
             <span
-              className={`block w-5 h-0.5 bg-white transition-all origin-center ${
+              className={`block w-5 h-0.5 bg-[#1D1B26] transition-all origin-center ${
                 mobileOpen ? "rotate-45 translate-y-[7px]" : ""
               }`}
             />
             <span
-              className={`block w-5 h-0.5 bg-white transition-all ${
+              className={`block w-5 h-0.5 bg-[#1D1B26] transition-all ${
                 mobileOpen ? "opacity-0" : ""
               }`}
             />
             <span
-              className={`block w-5 h-0.5 bg-white transition-all origin-center ${
+              className={`block w-5 h-0.5 bg-[#1D1B26] transition-all origin-center ${
                 mobileOpen ? "-rotate-45 -translate-y-[7px]" : ""
               }`}
             />
@@ -872,7 +1006,7 @@ function OwnerNavbar({
 
       {/* Mobile drawer */}
       {mobileOpen && (
-        <div className="md:hidden bg-[#0D3941] border-t border-white/10 px-4 py-3 flex flex-col gap-1">
+        <div className="md:hidden bg-white border-t border-[#F1E4DC] px-4 py-3 flex flex-col gap-1 shadow-lg">
           {ownerLinks.map(([s, l]) => (
             <button
               key={s}
@@ -882,8 +1016,8 @@ function OwnerNavbar({
               }}
               className={`text-left py-2.5 px-3 rounded-xl text-sm font-medium ${
                 screen === s
-                  ? "bg-white/15 text-white"
-                  : "text-white/60 hover:text-white hover:bg-white/10"
+                  ? "bg-[#FFF3EC] text-[#E8451D]"
+                  : "text-[#1D1B26] hover:bg-[#FFF8F4]"
               }`}
             >
               {l}
@@ -894,26 +1028,26 @@ function OwnerNavbar({
               setScreen("kyc")
               setMobileOpen(false)
             }}
-            className="text-left py-2.5 px-3 rounded-xl text-sm text-white/60 hover:text-white hover:bg-white/10"
+            className="text-left py-2.5 px-3 rounded-xl text-sm text-[#1D1B26] hover:bg-[#FFF8F4]"
           >
             📄 Xác thực KYC
           </button>
-          <div className="border-t border-white/10 mt-1 pt-1" />
+          <div className="border-t border-[#F1E4DC] mt-1 pt-1" />
           <button
             onClick={() => {
               onBackToRenter()
               setMobileOpen(false)
             }}
-            className="text-left py-2.5 px-3 rounded-xl text-sm text-white/70 hover:text-white hover:bg-white/10"
+            className="text-left py-2.5 px-3 rounded-xl text-sm text-[#1D1B26] hover:bg-[#FFF8F4]"
           >
-            ← Trang thuê đồ
+            ← Chế độ thuê đồ
           </button>
           <button
             onClick={() => {
               onLogout()
               setMobileOpen(false)
             }}
-            className="text-left py-2.5 px-3 rounded-xl text-sm text-red-400 hover:bg-white/5"
+            className="text-left py-2.5 px-3 rounded-xl text-sm text-red-500 hover:bg-red-50"
           >
             🚪 Đăng xuất
           </button>
@@ -1019,6 +1153,7 @@ function AuthScreen({
   const [socialLoading, setSocialLoading] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState("")
+  const [notice, setNotice] = useState("")
 
   useEffect(() => {
     if (step !== "otp_register" && step !== "forgot_otp") return
@@ -1052,6 +1187,7 @@ function AuthScreen({
   async function handleLogin(e: React.FormEvent) {
     e.preventDefault()
     setError("")
+    setNotice("")
     setLoading(true)
     try {
       const { user } = await api.auth.login(email, password)
@@ -1152,10 +1288,19 @@ function AuthScreen({
     }
   }
 
-  function handleForgotOtp() {
-    if (forgotOtp.join("").length < 6) return
-    setStep("forgot_reset")
+  // Hỏi máy chủ mã có đúng không trước, để không phải nhập mật khẩu mới rồi mới biết sai mã
+  async function handleForgotOtp() {
+    if (forgotOtp.join("").length < 6 || loading) return
     setError("")
+    setLoading(true)
+    try {
+      await api.auth.verifyOtp(forgotEmail, forgotOtp.join(""), "RESET_PASSWORD")
+      setStep("forgot_reset")
+    } catch (err: any) {
+      setError(err.message)
+    } finally {
+      setLoading(false)
+    }
   }
 
   async function handleForgotReset(e: React.FormEvent) {
@@ -1175,7 +1320,11 @@ function AuthScreen({
       setStep("form")
       setTab("login")
       setEmail(forgotEmail)
+      setPassword("")
+      setNewPw("")
+      setNewPw2("")
       setError("")
+      setNotice("Đặt lại mật khẩu thành công. Hãy đăng nhập bằng mật khẩu mới.")
     } catch (err: any) {
       setError(err.message)
       setStep("forgot_otp") // OTP sai/hết hạn -> quay lại nhập lại
@@ -1397,11 +1546,11 @@ function AuthScreen({
                 Xác thực email
               </p>
               <button
-                onClick={handleForgotOtp}
-                disabled={forgotOtp.join("").length < 6}
-                className="btn-primary w-full disabled:opacity-40"
+                onClick={() => void handleForgotOtp()}
+                disabled={forgotOtp.join("").length < 6 || loading}
+                className="btn-primary w-full disabled:opacity-40 flex items-center justify-center gap-2"
               >
-                Xác nhận
+                {loading && <Spinner />} Xác nhận
               </button>
               <button
                 onClick={resetToForm}
@@ -1601,11 +1750,10 @@ function AuthScreen({
                       Quên mật khẩu?
                     </button>
                   </div>
-                  <div className="text-xs text-[#737373] bg-[#F5F5F5] rounded-xl p-3">
-                    <p className="font-semibold text-[#4A4A4A] mb-1"></p>
-                    <p></p>
-                    <p></p>
-                  </div>
+                  {notice && (
+                    <p className="text-xs text-emerald-700 bg-emerald-50 rounded-xl px-3 py-2.5">✓ {notice}</p>
+                  )}
+                  {error && <p className="text-red-600 text-xs">{error}</p>}
                   <button
                     type="submit"
                     disabled={loading}
@@ -1751,7 +1899,6 @@ function HomeScreen({
   onToggleFav,
   onAuthClick,
   setScreen,
-  userCity,
   onSearch,
 }: {
   items: Item[]
@@ -1767,7 +1914,7 @@ function HomeScreen({
   const [selectedEvent, setSelectedEvent] = useState<string | null>(null)
   const [aiResult, setAiResult] = useState<string[] | null>(null)
   const [aiLoading, setAiLoading] = useState(false)
-  const [city, setCity] = useState(userCity)
+  const [city, setCity] = useState("")
   const [keyword, setKeyword] = useState("")
 
   function handleAI(ev: string) {
@@ -1787,21 +1934,20 @@ function HomeScreen({
 
   const displayed = items
     .filter((i) => i.status === "active" && i.ownerKyc === "verified")
-    .filter((i) => i.city === city)
+    .filter((i) => !city || i.city === city)
     .filter((i) => (aiResult ? aiResult.includes(i.category) : true))
-    .slice(0, 6)
-  const visualCatalog = items.length > 0 ? items : ITEMS
+  // Ảnh trưng bày ở đầu trang: chỉ dùng sản phẩm thật đang cho thuê (ưu tiên mỗi danh mục một món)
+  const visualCatalog = items.filter(
+    (item) => item.status === "active" && item.ownerKyc === "verified" && Boolean(item.images?.[0]),
+  )
   const visualItems = [
-    visualCatalog.find(
-      (item) => item.category === "Máy ảnh" && item.status === "active",
-    ),
-    visualCatalog.find(
-      (item) => item.category === "Đồ cắm trại" && item.status === "active",
-    ),
-    visualCatalog.find(
-      (item) => item.category === "Váy & Đầm" && item.status === "active",
-    ),
-  ].filter((item): item is Item => Boolean(item))
+    ...["Máy ảnh", "Đồ cắm trại", "Váy & Đầm"]
+      .map((c) => visualCatalog.find((item) => item.category === c))
+      .filter((item): item is Item => Boolean(item)),
+    ...visualCatalog,
+  ]
+    .filter((item, idx, arr) => arr.findIndex((x) => x.id === item.id) === idx)
+    .slice(0, 3)
   const categoryCards = [
     {
       label: "Tất cả",
@@ -1854,36 +2000,47 @@ function HomeScreen({
     : "—"
 
   return (
-    <div className="min-h-screen bg-[#F3F9FA]">
+    <div className="min-h-screen bg-[#FFF8F4]">
       <section className="market-hero relative overflow-hidden px-5 pb-8 pt-10 sm:px-8 sm:pt-12 lg:pb-10 lg:pt-14">
         <div className="relative z-10 mx-auto grid max-w-7xl items-center gap-8 lg:grid-cols-[1.05fr_0.95fr] lg:gap-4">
           <div className="relative z-10">
-            <p className="mb-4 text-xs font-mono uppercase tracking-[0.18em] text-[#45616B]">
-              CHỢ THUÊ THEO NGÀY <span className="text-[#FF5428]">·</span> KÝ
-              QUỸ BẢO VỆ
+            <p className="mc-hero-eyebrow mb-4">
+              <Icon name="bolt" size={18} stroke={2.2} /> Chợ thuê thông minh
             </p>
-            <h1 className="max-w-3xl text-6xl font-extrabold uppercase leading-[0.88] text-[#071C24] sm:text-7xl lg:text-[clamp(4.5rem,7.6vw,7rem)]">
+            <h1 className="mc-hero-title max-w-3xl">
               Đồ cần dùng
               <br />
-              <span className="text-[#FF5428]">săn lịch</span>
-              <br className="hidden sm:block" /> ngay hôm nay
+              <span>Săn lịch</span> ngay hôm nay
             </h1>
-            <p className="mb-6 mt-5 max-w-xl text-base leading-relaxed text-[#45616B] sm:text-lg">
-              Váy dự tiệc, máy ảnh, đồ cắm trại — xem lịch trống và giá thuê mỗi
-              ngày.
+            <p className="mb-7 mt-5 max-w-xl text-base leading-relaxed text-[#55525F] sm:text-lg">
+              Váy dự tiệc, máy ảnh, đồ cắm trại… xem lịch trống và giá thuê mỗi
+              ngày. Tiền được giữ an toàn cho đến khi bạn trả đồ.
             </p>
-            <div className="mb-7 flex flex-wrap gap-2">
-              {[
-                ["✓", "Ký quỹ an toàn"],
-                ["↗", "Linh hoạt nhận/trả"],
-                ["♥", "Đa dạng lựa chọn"],
-              ].map(([icon, label]) => (
+            <div className="mb-8 flex flex-wrap items-center gap-3">
+              <button type="button" className="mc-cta" onClick={() => onSearch("", "")}>
+                Khám phá ngay <Icon name="arrow" size={18} stroke={2.3} />
+              </button>
+              <button
+                type="button"
+                className="mc-cta-ghost"
+                onClick={() => document.getElementById("event-suggestions")?.scrollIntoView({ behavior: "smooth" })}
+              >
+                <span className="dot"><Icon name="play" size={14} stroke={2.4} /></span>
+                Gợi ý theo dịp
+              </button>
+            </div>
+            <div className="mb-7 flex flex-wrap gap-3">
+              {([
+                ["shield", "Ký quỹ an toàn"],
+                ["bolt", "Linh hoạt nhận/trả"],
+                ["heart", "Đa dạng lựa chọn"],
+              ] as [IconName, string][]).map(([icon, label]) => (
                 <div
                   key={label}
-                  className="flex items-center gap-2 rounded-2xl border border-white/80 bg-white/80 px-3 py-2 text-xs font-semibold text-[#183B48] shadow-sm backdrop-blur"
+                  className="market-benefit-chip flex items-center gap-2.5 font-semibold"
                 >
-                  <span className="flex h-7 w-7 items-center justify-center rounded-full bg-[#E4F5EF] text-sm text-[#16845B]">
-                    {icon}
+                  <span className="market-benefit-chip-icon flex items-center justify-center rounded-full">
+                    <Icon name={icon} size={17} stroke={2.1} />
                   </span>
                   {label}
                 </div>
@@ -1901,7 +2058,7 @@ function HomeScreen({
                   aria-label={item.title}
                   role="img"
                 >
-                  <img src={item.images[0]} alt={item.title} />
+                  <img src={imgUrl(item.images[0])} alt={item.title} />
                   <span className="market-showcase-caption">
                     <strong>{item.category}</strong>
                     <span>Từ {fmt(item.dailyPrice)}/ngày</span>
@@ -1914,11 +2071,15 @@ function HomeScreen({
                 <p>Món đồ cho mọi dịp</p>
               </div>
             )}
-            <p className="market-showcase-note">
-              Sử dụng thông minh
-              <br />
-              Sống tiện hơn
-            </p>
+            <div className="absolute right-2 top-2 z-10 hidden sm:flex items-center gap-3 rounded-2xl bg-white/95 px-4 py-3 shadow-[0_12px_30px_rgba(150,80,40,0.14)]">
+              <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#FFF3EC] text-[#FF5428]">
+                <Icon name="bolt" size={18} stroke={2.2} />
+              </span>
+              <span className="text-left leading-tight">
+                <strong className="block text-sm text-[#1D1B26]">Thuê dễ dàng</strong>
+                <span className="text-xs text-[#8A8693]">Chỉ vài thao tác</span>
+              </span>
+            </div>
           </div>
         </div>
 
@@ -1951,6 +2112,7 @@ function HomeScreen({
               className="w-full bg-transparent outline-none"
               aria-label="Chọn thành phố"
             >
+              <option value="">Tất cả thành phố</option>
               {CITIES.map((c) => (
                 <option key={c} value={c}>
                   {c === "TP.HCM" ? "TP. Hồ Chí Minh" : c}
@@ -1973,6 +2135,7 @@ function HomeScreen({
             const item = visualCatalog.find(
               (candidate) =>
                 candidate.status === "active" &&
+                Boolean(candidate.images?.[0]) &&
                 (!category.category ||
                   candidate.category === category.category),
             )
@@ -1991,7 +2154,11 @@ function HomeScreen({
                 }`}
               >
                 <span className="market-category-art">
-                  {item ? <img src={item.images[0]} alt="" /> : category.icon}
+                  {item ? (
+                    <img src={imgUrl(item.images[0])} alt="" />
+                  ) : (
+                    category.icon
+                  )}
                 </span>
                 <span className="market-category-copy">
                   <strong>{category.label}</strong>
@@ -2054,15 +2221,15 @@ function HomeScreen({
 
       <section
         id="event-suggestions"
-        className="border-y border-[#DCE8E9] bg-white/70 px-5 py-6 sm:px-8"
+        className="market-event-section border-y border-[#DCE8E9] bg-white/70 px-5 py-6 sm:px-8"
       >
         <div className="max-w-7xl mx-auto">
-          <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+          <div className="market-section-heading flex flex-wrap items-center justify-between gap-3 mb-4">
             <div>
-              <p className="text-xs font-mono uppercase tracking-widest text-[#70838A]">
+              <p className="text-sm font-semibold text-[#E8451D]">
                 Gợi ý theo dịp
               </p>
-              <h2 className="text-2xl font-bold uppercase text-[#071C24]">
+              <h2 className="text-2xl font-bold text-[#1D1B26]">
                 Bạn sắp có kế hoạch gì?
               </h2>
             </div>
@@ -2072,7 +2239,7 @@ function HomeScreen({
                   setAiResult(null)
                   setSelectedEvent(null)
                 }}
-                className="text-sm font-semibold text-[#E8451D]"
+                className="market-clear-suggestions text-sm font-semibold text-[#E8451D]"
               >
                 Xóa gợi ý
               </button>
@@ -2083,7 +2250,8 @@ function HomeScreen({
               <button
                 key={ev}
                 onClick={() => handleAI(ev)}
-                className={`flex items-center gap-2 rounded-full border px-4 py-2 text-sm font-medium transition-colors ${
+                aria-pressed={selectedEvent === ev}
+                className={`market-event-chip flex items-center gap-2 rounded-full border px-4 py-2 text-sm font-medium transition-colors ${
                   selectedEvent === ev
                     ? "border-[#FF5428] bg-[#FF5428] text-white"
                     : "border-[#DCE8E9] bg-white text-[#45616B] hover:border-[#FF5428] hover:text-[#E8451D]"
@@ -2105,48 +2273,49 @@ function HomeScreen({
             ))}
           </div>
           {aiLoading && (
-            <div className="flex items-center gap-2 mt-3 text-sm text-[#70838A]">
+            <div className="market-ai-loading flex items-center gap-2 mt-3 text-sm text-[#70838A]">
               <Spinner sm /> Đang tìm món phù hợp với dịp {selectedEvent}...
             </div>
           )}
           {aiResult && !aiLoading && (
-            <p className="mt-3 text-xs text-[#56827F]">
+            <p className="market-ai-result mt-3 text-xs text-[#56827F]">
               Đã lọc theo danh mục phù hợp: {aiResult.join(" · ")}
             </p>
           )}
         </div>
       </section>
 
-      <section className="max-w-7xl mx-auto px-5 py-10 sm:px-8">
-        <div className="flex items-center justify-between mb-6">
+      <section className="market-featured max-w-7xl mx-auto px-5 py-10 sm:px-8">
+        <div className="market-featured-heading flex items-center justify-between mb-6">
           <div>
-            <h2 className="text-3xl font-bold uppercase text-[#071C24]">
+            <h2 className="market-featured-title flex items-center gap-2 text-3xl font-bold text-[#1D1B26]">
+              <span className="text-[#FF5428]" aria-hidden="true">🔥</span>
               {selectedEvent
                 ? `Gợi ý cho ${selectedEvent}`
-                : "Đang được quan tâm tại " + city}
+                : city ? "Đang được quan tâm tại " + city : "Đang được quan tâm"}
             </h2>
-            <p className="text-sm text-[#70838A] mt-1">
+            <p className="market-featured-count text-sm text-[#70838A] mt-1">
               {displayed.length} sản phẩm · Ưu tiên món còn lịch và chủ đã xác
               minh
             </p>
           </div>
           <button
             onClick={() => onSearch("", city)}
-            className="hidden sm:block text-sm font-semibold text-[#E8451D] hover:underline"
+            className="market-see-all hidden sm:block text-sm font-semibold text-[#E8451D] hover:underline"
           >
             Xem tất cả →
           </button>
         </div>
         {displayed.length === 0 ? (
-          <div className="text-center py-16 text-[#737373]">
+          <Card className="market-empty-state text-center py-16 text-[#737373]">
             <p className="text-4xl mb-3">🔍</p>
             <p className="font-display text-xl text-[#1A1A1A] mb-2">
-              Chưa có sản phẩm tại {city}
+              {city ? `Chưa có sản phẩm tại ${city}` : "Chưa có sản phẩm nào"}
             </p>
             <p className="text-sm">Thử đổi thành phố hoặc bỏ lọc sự kiện</p>
-          </div>
+          </Card>
         ) : (
-          <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-6">
+          <div className="market-featured-grid grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4 sm:gap-5">
             {displayed.map((item) => (
               <ItemCard
                 key={item.id}
@@ -2190,42 +2359,25 @@ function ItemCard({
     almost_full: "Sắp hết chỗ",
     unavailable: "Hết hàng",
   }
-  const avCls: Record<string, string> = {
-    available: "bg-emerald-500",
-    almost_full: "bg-amber-500",
-    unavailable: "bg-red-500",
+  const fav = favorites.includes(item.id)
+  const avTone: Record<string, string> = {
+    available: "mc-badge-green",
+    almost_full: "mc-badge-amber",
+    unavailable: "mc-badge-red",
   }
+  const place = [item.category, item.city].filter(Boolean).join(" · ")
   return (
-    <article
-      className={`group overflow-hidden rounded-2xl border border-[#DCE8E9] bg-white shadow-sm transition-all duration-300 hover:-translate-y-0.5 hover:border-[#FFB39E] hover:shadow-lg ${
-        layout === "list" ? "sm:flex" : ""
-      }`}
-    >
+    <article className={`mc-card group ${layout === "list" ? "sm:flex-row" : ""}`}>
       <div
-        className={`relative overflow-hidden bg-[#EAF3F4] cursor-pointer ${
-          layout === "list"
-            ? "aspect-[4/3] sm:aspect-auto sm:h-48 sm:w-64 sm:flex-none"
-            : "aspect-[4/3]"
-        }`}
+        className={`mc-card-img ${layout === "list" ? "sm:w-64 sm:flex-none sm:mb-2" : ""}`}
         onClick={() => onSelect(item)}
       >
-        <img
-          src={item.images[0]}
-          alt={item.title}
-          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
-        />
-        <div className="absolute top-3 left-3 flex gap-1.5">
-          <span
-            className={`flex items-center gap-1 text-[10px] font-mono text-white px-2 py-0.5 rounded-full ${avCls[item.availability]}`}
-          >
-            <span className="w-1.5 h-1.5 rounded-full bg-white/70 inline-block" />
+        <img src={item.images[0]} alt={item.title} loading="lazy" />
+        <div className="absolute top-2.5 left-2.5 flex flex-wrap gap-1.5">
+          <span className={`mc-badge ${avTone[item.availability] ?? "mc-badge-green"}`}>
+            <span className="h-1.5 w-1.5 rounded-full bg-current" />
             {avLabels[item.availability]}
           </span>
-          {item.ownerKyc === "verified" && (
-            <span className="text-[10px] font-mono bg-white/90 text-emerald-700 px-2 py-0.5 rounded-full">
-              ✓ Chủ xác thực
-            </span>
-          )}
         </div>
         <button
           onClick={(e) => {
@@ -2236,41 +2388,49 @@ function ItemCard({
             }
             onToggleFav(item.id)
           }}
-          className={`absolute top-3 right-3 w-8 h-8 rounded-full flex items-center justify-center text-base shadow transition-all ${
-            favorites.includes(item.id)
-              ? "bg-[#FF5428] text-white"
-              : "bg-white/80 text-[#737373] hover:bg-white hover:text-[#FF5428]"
-          }`}
+          aria-label={fav ? "Bỏ yêu thích" : "Yêu thích"}
+          className={`mc-fav ${fav ? "on" : ""}`}
         >
-          {favorites.includes(item.id) ? "♥" : "♡"}
+          {fav ? "♥" : "♡"}
         </button>
       </div>
-      <div
-        className={`cursor-pointer p-4 ${
-          layout === "list" ? "flex flex-1 flex-col justify-center sm:px-6" : ""
-        }`}
-        onClick={() => onSelect(item)}
-      >
-        <p className="text-[10px] font-mono text-[#737373] uppercase tracking-wider mb-1">
-          {item.category} · {item.city}
-        </p>
-        <h3 className="mb-2 truncate font-display text-base leading-snug text-[#102832]">
-          {item.title}
-        </h3>
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-1.5">
-            <Stars n={item.rating} />
-            <span className="text-xs text-[#737373] font-mono">
-              {item.rating} ({item.reviewCount})
+      <div className="mc-card-body" onClick={() => onSelect(item)}>
+        <p className="mc-card-meta flex items-center gap-1.5">
+          {place || "Chưa cập nhật khu vực"}
+          {item.ownerKyc === "verified" && (
+            <span className="ml-auto inline-flex items-center gap-0.5 text-[11px] font-semibold text-[#12804F]" title="Chủ đồ đã xác minh danh tính">
+              <Icon name="shield" size={13} stroke={2.2} /> Đã xác minh
             </span>
-          </div>
-          <div className="text-right">
-            <p className="font-mono text-sm font-semibold text-[#E8451D]">
-              {fmt(item.dailyPrice)}
-            </p>
-            <p className="text-[10px] text-[#737373]">/ngày</p>
-          </div>
+          )}
+        </p>
+        <h3 className="mc-card-title">{item.title}</h3>
+        <div className="mc-card-rating">
+          {item.reviewCount > 0 ? (
+            <>
+              <span className="star">★</span>
+              <strong className="text-[#1D1B26]">{item.rating.toFixed(1)}</strong>
+              <span>({item.reviewCount} đánh giá)</span>
+            </>
+          ) : (
+            <span>Chưa có đánh giá</span>
+          )}
         </div>
+        <div className="mt-auto flex items-end justify-between gap-2 pt-1">
+          <p className="mc-card-price">
+            {fmt(item.dailyPrice)}
+            <small>/ngày</small>
+          </p>
+        </div>
+        <button
+          type="button"
+          className="mc-card-btn"
+          onClick={(e) => {
+            e.stopPropagation()
+            onSelect(item)
+          }}
+        >
+          Thuê ngay
+        </button>
       </div>
     </article>
   )
@@ -2279,6 +2439,17 @@ function ItemCard({
 // ═══════════════════════════════════════════════════════════════════════════════
 // PRODUCT LIST (A2)
 // ═══════════════════════════════════════════════════════════════════════════════
+/** Bỏ dấu tiếng Việt + chữ thường, an toàn với null/undefined. */
+function foldVi(s: string | null | undefined): string {
+  return (s ?? "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/đ/g, "d")
+    .replace(/Đ/g, "D")
+    .toLowerCase()
+    .trim()
+}
+
 function ProductsScreen({
   items,
   user,
@@ -2310,6 +2481,57 @@ function ProductsScreen({
   const [tag, setTag] = useState("")
   const [viewMode, setViewMode] = useState<"grid" | "list">("grid")
 
+  // ── Phân trang ở server: mỗi lần chỉ tải PAGE_SIZE món, bấm "Xem thêm" để tải trang kế ──
+  const PAGE_SIZE = 24
+  const [results, setResults] = useState<Item[]>([])
+  const [total, setTotal] = useState(0)
+  const [pageIdx, setPageIdx] = useState(0)
+  const [hasNext, setHasNext] = useState(false)
+  const [loadingPage, setLoadingPage] = useState(true)
+  const [pageError, setPageError] = useState("")
+  const [debouncedSearch, setDebouncedSearch] = useState(initialSearch)
+  const reqSeq = useRef(0)
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedSearch(search), 350)
+    return () => clearTimeout(t)
+  }, [search])
+  const fetchPage = (pageNo: number, append: boolean) => {
+    const seq = ++reqSeq.current
+    setLoadingPage(true)
+    setPageError("")
+    api.items
+      .page({
+        page: pageNo,
+        size: PAGE_SIZE,
+        category: cat || undefined,
+        city: city || undefined,
+        availability: avail || undefined,
+        minPrice: priceMin ? Number(priceMin) : undefined,
+        maxPrice: priceMax ? Number(priceMax) : undefined,
+        tag: tag || undefined,
+        keyword: debouncedSearch.trim() || undefined,
+        sort: sortBy,
+      })
+      .then((r) => {
+        if (seq !== reqSeq.current) return // bỏ kết quả cũ khi người dùng đã đổi bộ lọc
+        setResults((prev) => (append ? [...prev, ...r.content.filter((x) => !prev.some((p) => p.id === x.id))] : r.content))
+        setTotal(r.totalElements)
+        setPageIdx(r.page)
+        setHasNext(r.hasNext)
+      })
+      .catch((e) => {
+        if (seq === reqSeq.current) setPageError(e instanceof Error ? e.message : "Không tải được danh sách")
+      })
+      .finally(() => {
+        if (seq === reqSeq.current) setLoadingPage(false)
+      })
+  }
+  useEffect(() => {
+    fetchPage(0, false)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cat, city, avail, priceMin, priceMax, tag, sortBy, debouncedSearch])
+
+  // Lọc tại trình duyệt chỉ còn dùng làm dự phòng khi API phân trang lỗi
   const filtered = items
     .filter((i) => i.status === "active" && i.ownerKyc === "verified")
     .filter((i) => !cat || i.category === cat)
@@ -2318,13 +2540,14 @@ function ProductsScreen({
     .filter((i) => !priceMin || i.dailyPrice >= Number(priceMin))
     .filter((i) => !priceMax || i.dailyPrice <= Number(priceMax))
     .filter((i) => !tag || i.tags.includes(tag))
-    .filter(
-      (i) =>
-        !search ||
-        [i.title, i.category, i.city, ...i.tags].some((value) =>
-          value.toLowerCase().includes(search.toLowerCase()),
-        ),
-    )
+    .filter((i) => {
+      if (!search.trim()) return true
+      // Tìm không phân biệt hoa/thường và dấu: "may anh" vẫn ra "Máy ảnh"
+      const q = foldVi(search)
+      return [i.title, i.category, i.city, i.district, i.description, ...(i.tags ?? [])].some(
+        (value) => typeof value === "string" && foldVi(value).includes(q),
+      )
+    })
     .sort((a, b) =>
       sortBy === "rating"
         ? b.rating - a.rating
@@ -2339,13 +2562,7 @@ function ProductsScreen({
   )
   const visualCategoryItems = CATEGORIES.map(
     (category) =>
-      categoryItems.find((item) => item.category === category) ??
-      ITEMS.find(
-        (item) =>
-          item.category === category &&
-          item.status === "active" &&
-          item.ownerKyc === "verified",
-      ),
+      categoryItems.find((item) => item.category === category && Boolean(item.images?.[0])),
   ).filter((item): item is Item => Boolean(item))
   const categoryImage =
     visualCategoryItems.find((item) => item.category === cat)?.images[0] ??
@@ -2391,11 +2608,11 @@ function ProductsScreen({
   }
 
   return (
-    <div className="min-h-screen bg-[#F3F9FA]">
-      <div className="mx-auto max-w-7xl px-4 py-5 sm:px-6 lg:py-8">
+    <div className="products-screen min-h-screen bg-[#FFF8F4]">
+      <div className="products-shell mx-auto max-w-7xl px-4 py-5 sm:px-6 lg:py-8">
         <nav
           aria-label="Đường dẫn"
-          className="mb-4 flex items-center gap-2 text-xs text-[#70838A]"
+          className="products-breadcrumb mb-4 flex items-center gap-2 text-xs text-[#70838A]"
         >
           <span>Trang chủ</span>
           <span>›</span>
@@ -2408,7 +2625,7 @@ function ProductsScreen({
           )}
         </nav>
 
-        <div className="mb-5 flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+        <div className="products-header mb-5 flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
           <div>
             <p className="mb-1 text-xs font-mono uppercase tracking-[0.16em] text-[#70838A]">
               Muốn thuê · Muốn chợ
@@ -2422,24 +2639,24 @@ function ProductsScreen({
                 : "Khám phá món đồ cho thuê phù hợp với nhu cầu của bạn"}
             </p>
           </div>
-          <label className="flex w-full items-center gap-3 rounded-2xl border border-[#DCE8E9] bg-white px-4 py-3 shadow-sm sm:max-w-sm">
+          <label className="products-search flex w-full items-center gap-3 rounded-2xl border border-[#DCE8E9] bg-white px-4 py-3 shadow-sm sm:max-w-sm">
             <span className="text-lg text-[#FF5428]" aria-hidden="true">
               ⌕
             </span>
-            <input
+            <Input
               value={search}
               onChange={(event) => setSearch(event.target.value)}
               placeholder={
                 cat ? `Tìm trong danh mục ${cat}...` : "Tìm kiếm sản phẩm..."
               }
               aria-label="Tìm kiếm sản phẩm"
-              className="w-full bg-transparent text-sm outline-none placeholder:text-[#9AA9AE]"
+              className="products-search-input w-full bg-transparent text-sm outline-none placeholder:text-[#9AA9AE]"
             />
           </label>
         </div>
 
         {categoryImage && (
-          <section className="relative mb-6 flex min-h-36 items-center overflow-hidden rounded-3xl bg-[#FFF0E8] sm:min-h-40">
+          <section className="products-banner relative mb-6 flex min-h-36 items-center overflow-hidden rounded-3xl bg-[#FFF0E8] sm:min-h-40">
             <div className="relative z-10 max-w-xl px-6 py-6 sm:px-9">
               <p className="mb-2 text-xs font-mono uppercase tracking-[0.15em] text-[#C4602A]">
                 Gợi ý dành cho bạn
@@ -2452,17 +2669,17 @@ function ProductsScreen({
               <p className="mt-1 text-sm text-[#526C75]">
                 Lựa chọn đa dạng, giá thuê tốt, gần bạn
               </p>
-              <button
+              <Button
                 type="button"
                 onClick={() =>
                   document
                     .getElementById("rental-results")
                     ?.scrollIntoView({ behavior: "smooth" })
                 }
-                className="mt-4 rounded-full bg-[#FF5428] px-5 py-2 text-sm font-semibold text-white transition hover:bg-[#E8451D]"
+                className="products-banner-action mt-4 rounded-full bg-[#FF5428] px-5 py-2 text-sm font-semibold text-white transition hover:bg-[#E8451D]"
               >
                 Khám phá ngay <span aria-hidden="true">→</span>
-              </button>
+              </Button>
             </div>
             <img
               src={categoryImage}
@@ -2473,7 +2690,10 @@ function ProductsScreen({
           </section>
         )}
 
-        <section aria-labelledby="browse-categories" className="mb-7">
+        <section
+          aria-labelledby="browse-categories"
+          className="products-category-section mb-7"
+        >
           <div className="mb-3 flex items-end justify-between">
             <div>
               <h2
@@ -2505,7 +2725,7 @@ function ProductsScreen({
                   type="button"
                   aria-pressed={selected}
                   onClick={() => setCat(selected ? "" : category)}
-                  className={`group overflow-hidden rounded-2xl border bg-white text-left shadow-sm transition hover:-translate-y-0.5 hover:shadow-md ${
+                  className={`products-category-card group overflow-hidden rounded-2xl border bg-white text-left shadow-sm transition hover:-translate-y-0.5 hover:shadow-md ${
                     selected
                       ? "border-[#FF5428] ring-2 ring-[#FF5428]/15"
                       : "border-[#DCE8E9] hover:border-[#FFB39E]"
@@ -2540,28 +2760,29 @@ function ProductsScreen({
 
         <div
           id="rental-results"
-          className="grid items-start gap-5 lg:grid-cols-[250px_minmax(0,1fr)]"
+          className="products-layout grid items-start gap-5 lg:grid-cols-[250px_minmax(0,1fr)]"
         >
-          <aside className="rounded-2xl border border-[#DCE8E9] bg-white p-5 shadow-sm">
+          <aside className="ui-card products-filter rounded-2xl border border-[#DCE8E9] bg-white p-5 shadow-sm">
             <div className="mb-4 flex items-center justify-between">
               <h2 className="font-semibold text-[#102832]">
                 ⚑ Bộ lọc tìm kiếm
               </h2>
-              <button
+              <Button
+                variant="ghost"
                 type="button"
                 onClick={resetFilters}
                 className="text-xs font-semibold text-[#FF5428] hover:underline"
               >
                 Xóa tất cả
-              </button>
+              </Button>
             </div>
             <div className="space-y-4">
               <label className="block">
                 <span className="label">DANH MỤC</span>
-                <select
+                <Select
                   value={cat}
                   onChange={(event) => setCat(event.target.value)}
-                  className="input mt-1 w-full"
+                  className="products-control input mt-1 w-full"
                 >
                   <option value="">Tất cả danh mục</option>
                   {CATEGORIES.map((category) => (
@@ -2569,14 +2790,14 @@ function ProductsScreen({
                       {category}
                     </option>
                   ))}
-                </select>
+                </Select>
               </label>
               <label className="block">
                 <span className="label">THÀNH PHỐ / KHU VỰC</span>
-                <select
+                <Select
                   value={city}
                   onChange={(event) => setCity(event.target.value)}
-                  className="input mt-1 w-full"
+                  className="products-control input mt-1 w-full"
                 >
                   <option value="">Tất cả thành phố</option>
                   {CITIES.map((place) => (
@@ -2584,7 +2805,7 @@ function ProductsScreen({
                       {place}
                     </option>
                   ))}
-                </select>
+                </Select>
               </label>
               <fieldset>
                 <legend className="label mb-2">TÌNH TRẠNG</legend>
@@ -2611,23 +2832,23 @@ function ProductsScreen({
               </fieldset>
               <div>
                 <span className="label">KHOẢNG GIÁ (₫/NGÀY)</span>
-                <div className="mt-1 flex gap-2">
-                  <input
+                <div className="products-price-range mt-1 flex gap-2">
+                  <Input
                     type="number"
                     min="0"
                     value={priceMin}
                     onChange={(event) => setPriceMin(event.target.value)}
                     placeholder="Từ"
-                    className="input w-full"
+                    className="products-control input w-full"
                     aria-label="Giá tối thiểu"
                   />
-                  <input
+                  <Input
                     type="number"
                     min="0"
                     value={priceMax}
                     onChange={(event) => setPriceMax(event.target.value)}
                     placeholder="Đến"
-                    className="input w-full"
+                    className="products-control input w-full"
                     aria-label="Giá tối đa"
                   />
                 </div>
@@ -2635,10 +2856,10 @@ function ProductsScreen({
               {availableTags.length > 0 && (
                 <label className="block">
                   <span className="label">DỊP SỬ DỤNG</span>
-                  <select
+                  <Select
                     value={tag}
                     onChange={(event) => setTag(event.target.value)}
-                    className="input mt-1 w-full"
+                    className="products-control input mt-1 w-full"
                   >
                     <option value="">Tất cả nhu cầu</option>
                     {availableTags.map((value) => (
@@ -2646,27 +2867,29 @@ function ProductsScreen({
                         {value}
                       </option>
                     ))}
-                  </select>
+                  </Select>
                 </label>
               )}
-              <button
+              <Button
+                variant="primary"
                 type="button"
                 onClick={() =>
                   document
                     .getElementById("rental-results")
                     ?.scrollIntoView({ behavior: "smooth" })
                 }
-                className="w-full rounded-xl bg-[#FF5428] px-4 py-3 text-sm font-semibold text-white shadow-sm transition hover:bg-[#E8451D]"
+                className="products-filter-action w-full rounded-xl bg-[#FF5428] px-4 py-3 text-sm font-semibold text-white shadow-sm transition hover:bg-[#E8451D]"
               >
                 ⌕ Xem kết quả
-              </button>
-              <button
+              </Button>
+              <Button
+                variant="secondary"
                 type="button"
                 onClick={resetFilters}
-                className="w-full rounded-xl border border-[#DCE8E9] px-4 py-2.5 text-sm text-[#45616B] transition hover:border-[#FF5428] hover:text-[#E8451D]"
+                className="products-filter-reset w-full rounded-xl border border-[#DCE8E9] px-4 py-2.5 text-sm text-[#45616B] transition hover:border-[#FF5428] hover:text-[#E8451D]"
               >
                 ↺ Xóa bộ lọc
-              </button>
+              </Button>
               <div className="rounded-xl bg-[#FFF7E9] p-3 text-xs leading-relaxed text-[#775A2D]">
                 💡 Mẹo nhỏ
                 <br />
@@ -2675,8 +2898,8 @@ function ProductsScreen({
             </div>
           </aside>
 
-          <section aria-label="Kết quả thuê">
-            <div className="mb-4 rounded-2xl border border-[#DCE8E9] bg-white p-4 shadow-sm">
+          <section aria-label="Kết quả thuê" className="products-results">
+            <Card className="products-results-summary mb-4 rounded-2xl border border-[#DCE8E9] bg-white p-4 shadow-sm">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <h2 className="text-xl font-bold text-[#102832]">
@@ -2685,24 +2908,24 @@ function ProductsScreen({
                   <p className="text-sm text-[#70838A]">
                     Tìm thấy{" "}
                     <strong className="text-[#FF5428]">
-                      {filtered.length}
+                      {pageError ? filtered.length : total}
                     </strong>{" "}
                     sản phẩm phù hợp
                   </p>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="products-results-toolbar flex items-center gap-2">
                   <label className="flex items-center gap-2 text-xs text-[#70838A]">
                     Sắp xếp
-                    <select
+                    <Select
                       value={sortBy}
                       onChange={(event) => setSortBy(event.target.value)}
-                      className="input py-2"
+                      className="products-control input py-2"
                     >
                       <option value="rating">Phổ biến nhất</option>
                       <option value="price_asc">Giá tăng dần</option>
                       <option value="price_desc">Giá giảm dần</option>
                       <option value="newest">Mới nhất</option>
-                    </select>
+                    </Select>
                   </label>
                   <div
                     className="hidden rounded-xl border border-[#DCE8E9] p-1 sm:flex"
@@ -2738,7 +2961,7 @@ function ProductsScreen({
                 </div>
               </div>
               {activeFilters.length > 0 && (
-                <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-[#E6EEF1] pt-3">
+                <div className="products-active-filters mt-4 flex flex-wrap items-center gap-2 border-t border-[#E6EEF1] pt-3">
                   <span className="text-xs font-semibold text-[#45616B]">
                     Bộ lọc đang áp dụng:
                   </span>
@@ -2762,9 +2985,13 @@ function ProductsScreen({
                   </button>
                 </div>
               )}
-            </div>
-            {filtered.length === 0 ? (
-              <div className="rounded-2xl border border-[#DCE8E9] bg-white py-16 text-center">
+            </Card>
+            {!pageError && loadingPage && results.length === 0 ? (
+              <Card className="rounded-2xl border border-[#DCE8E9] bg-white py-16 text-center text-sm text-[#70838A]">
+                Đang tải sản phẩm…
+              </Card>
+            ) : (pageError ? filtered : results).length === 0 ? (
+              <Card className="products-empty rounded-2xl border border-[#DCE8E9] bg-white py-16 text-center">
                 <p className="mb-3 text-4xl">🔍</p>
                 <p className="font-display text-xl text-[#102832]">
                   Không tìm thấy sản phẩm phù hợp
@@ -2772,23 +2999,24 @@ function ProductsScreen({
                 <p className="mt-1 text-sm text-[#70838A]">
                   Thử thay đổi bộ lọc hoặc từ khóa tìm kiếm.
                 </p>
-                <button
+                <Button
+                  variant="primary"
                   type="button"
                   onClick={resetFilters}
-                  className="mt-4 rounded-xl bg-[#FF5428] px-5 py-2.5 text-sm font-semibold text-white"
+                  className="products-empty-action mt-4 rounded-xl bg-[#FF5428] px-5 py-2.5 text-sm font-semibold text-white"
                 >
                   Xóa bộ lọc
-                </button>
-              </div>
+                </Button>
+              </Card>
             ) : (
               <div
                 className={
                   viewMode === "grid"
-                    ? "grid gap-4 sm:grid-cols-2 xl:grid-cols-3"
-                    : "grid gap-3"
+                    ? "products-grid grid gap-4 sm:grid-cols-2 xl:grid-cols-3"
+                    : "products-list grid gap-3"
                 }
               >
-                {filtered.map((item) => (
+                {(pageError ? filtered : results).map((item) => (
                   <ItemCard
                     key={item.id}
                     item={item}
@@ -2801,6 +3029,29 @@ function ProductsScreen({
                   />
                 ))}
               </div>
+            )}
+            {!pageError && results.length > 0 && (
+              <div className="mt-6 flex flex-col items-center gap-2">
+                <p className="text-xs text-[#70838A]">
+                  Đang hiển thị {results.length} / {total} sản phẩm
+                </p>
+                {hasNext && (
+                  <Button
+                    type="button"
+
+                    disabled={loadingPage}
+                    onClick={() => fetchPage(pageIdx + 1, true)}
+                    className="rounded-full border border-[#FF5428] bg-white px-6 py-2.5 text-sm font-semibold text-[#FF5428] hover:bg-[#FFF0E8] disabled:opacity-60"
+                  >
+                    {loadingPage ? "Đang tải…" : `Xem thêm ${Math.min(PAGE_SIZE, total - results.length)} sản phẩm`}
+                  </Button>
+                )}
+              </div>
+            )}
+            {pageError && (
+              <p className="mt-3 text-center text-xs text-[#70838A]">
+                Không tải được theo trang ({pageError}), đang hiển thị danh sách dự phòng.
+              </p>
             )}
           </section>
         </div>
@@ -2826,30 +3077,125 @@ const MONTH_NAMES = [
   "Tháng 11",
   "Tháng 12",
 ]
-const DAYS_IN_MONTH = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// CÀI ĐẶT HỆ THỐNG (admin chỉnh ở trang Cài đặt) — đọc từ /api/settings/public
+// Giá trị mặc định trùng với backend để trang vẫn hiển thị được khi chưa tải xong.
+// ═══════════════════════════════════════════════════════════════════════════════
+const DEFAULT_SETTINGS: Record<string, string> = {
+  service_fee_rate: "0.05",
+  min_rental_days: "1",
+  payout_delay_days: "3",
+  payment_timeout_minutes: "30",
+  late_cancel_hours: "24",
+  late_cancel_fee_pct: "50",
+  no_show_fee_pct: "50",
+}
+/** Hằng số chính sách cọc ở backend (DepositService.OWNER_CLAIM_DAYS / RENTER_RESPOND_HOURS) */
+const OWNER_CLAIM_DAYS = 3
+const RENTER_RESPOND_HOURS = 48
+let publicSettingsCache: Record<string, string> = { ...DEFAULT_SETTINGS }
+let publicSettingsPromise: Promise<Record<string, string>> | null = null
+function loadPublicSettings(force = false): Promise<Record<string, string>> {
+  if (!publicSettingsPromise || force) {
+    publicSettingsPromise = api.settings
+      .public()
+      .then((list) => {
+        const next = { ...publicSettingsCache }
+        list.forEach((s) => {
+          if (s?.key && s.value != null) next[s.key] = String(s.value)
+        })
+        publicSettingsCache = next
+        return next
+      })
+      .catch(() => {
+        publicSettingsPromise = null // lần sau thử lại
+        return publicSettingsCache
+      })
+  }
+  return publicSettingsPromise
+}
+/** Luôn hỏi lại khi mở màn hình để admin đổi cài đặt là người dùng thấy ngay. */
+function usePublicSettings(): Record<string, string> {
+  const [settings, setSettings] = useState(publicSettingsCache)
+  useEffect(() => {
+    let alive = true
+    void loadPublicSettings(true).then((s) => alive && setSettings(s))
+    return () => {
+      alive = false
+    }
+  }, [])
+  return settings
+}
+function settingNum(s: Record<string, string>, key: string, min = 0, max = Number.MAX_SAFE_INTEGER): number {
+  const n = Number(s[key])
+  if (Number.isFinite(n) && n >= min && n <= max) return n
+  return Number(DEFAULT_SETTINGS[key] ?? 0)
+}
+const currentFeeRate = () => settingNum(publicSettingsCache, "service_fee_rate", 0, 1)
+function useServiceFeeRate(): number {
+  return settingNum(usePublicSettings(), "service_fee_rate", 0, 1)
+}
+const feePct = (rate: number) => `${Number((rate * 100).toFixed(2)).toLocaleString("vi-VN")}%`
 
 function RentalCalendar({
   itemId,
   start,
   end,
   onSelect,
+  cal,
+  variantId,
+  qty = 1,
 }: {
   itemId: number
   start: string
   end: string
   onSelect: (s: string, e: string) => void
+  /** Lịch số lượng (từ trang chi tiết). Không truyền → dùng danh sách ngày kín cũ. */
+  cal?: ItemCalendar | null
+  variantId?: number | null
+  qty?: number
 }) {
-  const booked = BOOKED_DAYS[itemId] ?? []
+  // Ngày bị khóa: không đủ số cái cho số lượng đã chọn (hoặc ngày kín theo API cũ), dạng "YYYY-MM-DD"
+  const [legacyBooked, setLegacyBooked] = useState<string[]>([])
+  const [bookedError, setBookedError] = useState(false)
+  useEffect(() => {
+    if (cal !== undefined) return
+    let alive = true
+    setBookedError(false)
+    api.items
+      .bookedDates(itemId)
+      .then((d) => alive && setLegacyBooked(d))
+      .catch(() => alive && setBookedError(true))
+    return () => {
+      alive = false
+    }
+  }, [itemId, cal])
+  const booked = useMemo(() => {
+    if (cal === undefined) return legacyBooked
+    const { capacity, map } = remainingMap(cal, variantId)
+    if (capacity < qty) return ["*"] // không đủ số lượng ngày nào cả
+    return [...map.entries()].filter(([, left]) => left < qty).map(([d]) => d)
+  }, [cal, variantId, qty, legacyBooked])
+  const minDays = Math.max(1, Math.round(settingNum(usePublicSettings(), "min_rental_days", 1, 365)))
+  const [minDaysHint, setMinDaysHint] = useState(false)
   const [selecting, setSelecting] = useState<"start" | "end">("start")
   const [hov, setHov] = useState<string | null>(null)
-  const [year, setYear] = useState(2026)
-  const [month, setMonth] = useState(9) // 1-indexed
+  const [visibleMonth, setVisibleMonth] = useState(() => {
+    const now = new Date()
+    return new Date(now.getFullYear(), now.getMonth(), 1)
+  })
+  const year = visibleMonth.getFullYear()
+  const month = visibleMonth.getMonth() + 1
 
   function isoDate(y: number, m: number, d: number) {
     return `${y}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`
   }
-  function isBooked(d: number) {
-    return booked.includes(d) && month === 9 && year === 2026
+  function isBooked(iso: string) {
+    return booked[0] === "*" || booked.includes(iso)
+  }
+  function rangeHasBookedDay(from: string, to: string) {
+    return booked[0] === "*" || booked.some((d) => d >= from && d <= to)
   }
   function isInRange(iso: string) {
     if (!start) return false
@@ -2857,65 +3203,171 @@ function RentalCalendar({
     const [lo, hiS] = [start, hi].sort()
     return iso > lo && iso < hiS
   }
-  const today = isoDate(2026, 9, 19)
+  const now = new Date()
+  const today = isoDate(now.getFullYear(), now.getMonth() + 1, now.getDate())
+  const calendarYears = Array.from(
+    { length: 31 },
+    (_, index) => now.getFullYear() - 15 + index,
+  )
 
   function click(d: number) {
     const iso = isoDate(year, month, d)
-    if (isBooked(d)) return
+    if (iso < today || isBooked(iso)) return
+    setMinDaysHint(false)
     if (selecting === "start") {
       onSelect(iso, "")
       setSelecting("end")
     } else {
-      if (iso <= start) {
+      if (iso < start) {
         onSelect(iso, "")
+      } else if (rangeHasBookedDay(start, iso)) {
+        return
+      } else if (daysBetween(start, iso) < minDays) {
+        // Bấm lại đúng ngày bắt đầu = thuê 1 ngày; chặn nếu admin đặt số ngày tối thiểu lớn hơn
+        setMinDaysHint(true)
       } else {
         onSelect(start, iso)
         setSelecting("start")
       }
     }
   }
-  function prevMonth() {
-    if (month === 1) {
-      setYear((y) => y - 1)
-      setMonth(12)
-    } else {
-      setMonth((m) => m - 1)
+  /** Chọn nhanh N ngày tính từ ngày bắt đầu (hoặc hôm nay). */
+  function quickPick(n: number) {
+    const base = start || today
+    const [y, m, d] = base.split("-").map(Number)
+    const endDate = new Date(y, m - 1, d + n - 1)
+    const endIso = isoDate(endDate.getFullYear(), endDate.getMonth() + 1, endDate.getDate())
+    if (rangeHasBookedDay(base, endIso) || isBooked(base)) {
+      setMinDaysHint(false)
+      setQuickBlocked(n)
+      return
     }
+    setQuickBlocked(null)
+    setMinDaysHint(false)
+    onSelect(base, endIso)
+    setSelecting("start")
+  }
+  const [quickBlocked, setQuickBlocked] = useState<number | null>(null)
+  function prevMonth() {
+    setVisibleMonth((current) =>
+      new Date(current.getFullYear(), current.getMonth() - 1, 1),
+    )
   }
   function nextMonth() {
-    if (month === 12) {
-      setYear((y) => y + 1)
-      setMonth(1)
-    } else {
-      setMonth((m) => m + 1)
-    }
+    setVisibleMonth((current) =>
+      new Date(current.getFullYear(), current.getMonth() + 1, 1),
+    )
   }
 
-  const daysInMonth = DAYS_IN_MONTH[month - 1]
+  const daysInMonth = new Date(year, month, 0).getDate()
   const firstDow = new Date(year, month - 1, 1).getDay() // 0=Sun
 
   return (
     <div>
       <div className="flex justify-between items-center mb-3">
         <button
+          type="button"
           onClick={prevMonth}
+          aria-label="Tháng trước"
           className="w-8 h-8 rounded-lg hover:bg-[#F0F0F0] flex items-center justify-center text-[#4A4A4A] transition-colors"
         >
           ‹
         </button>
-        <p className="text-sm font-semibold text-[#1A1A1A]">
-          {MONTH_NAMES[month - 1]} / {year}
-        </p>
+        <div className="flex items-center gap-2">
+          <label className="sr-only" htmlFor={`calendar-month-${itemId}`}>
+            Chọn tháng
+          </label>
+          <select
+            id={`calendar-month-${itemId}`}
+            aria-label="Chọn tháng"
+            value={month}
+            onChange={(event) =>
+              setVisibleMonth(
+                (current) =>
+                  new Date(
+                    current.getFullYear(),
+                    Number(event.target.value) - 1,
+                    1,
+                  ),
+              )
+            }
+            className="rounded-lg border border-[#E2E2E2] bg-white px-2 py-1 text-sm font-semibold text-[#1A1A1A]"
+          >
+            {MONTH_NAMES.map((monthName, index) => (
+              <option key={monthName} value={index + 1}>
+                {monthName}
+              </option>
+            ))}
+          </select>
+          <label className="sr-only" htmlFor={`calendar-year-${itemId}`}>
+            Chọn năm
+          </label>
+          <select
+            id={`calendar-year-${itemId}`}
+            aria-label="Chọn năm"
+            value={year}
+            onChange={(event) =>
+              setVisibleMonth(
+                (current) =>
+                  new Date(
+                    Number(event.target.value),
+                    current.getMonth(),
+                    1,
+                  ),
+              )
+            }
+            className="rounded-lg border border-[#E2E2E2] bg-white px-2 py-1 text-sm font-semibold text-[#1A1A1A]"
+          >
+            {calendarYears.map((calendarYear) => (
+              <option key={calendarYear} value={calendarYear}>
+                {calendarYear}
+              </option>
+            ))}
+          </select>
+        </div>
         <button
+          type="button"
           onClick={nextMonth}
+          aria-label="Tháng sau"
           className="w-8 h-8 rounded-lg hover:bg-[#F0F0F0] flex items-center justify-center text-[#4A4A4A] transition-colors"
         >
           ›
         </button>
       </div>
-      <p className="text-xs font-mono text-[#FF5428] text-center mb-3">
-        {selecting === "start" ? "→ Chọn ngày bắt đầu" : "→ Chọn ngày kết thúc"}
+      <p className="text-xs font-mono text-[#FF5428] text-center mb-2">
+        {selecting === "start"
+          ? "→ Chọn ngày bắt đầu"
+          : "→ Chọn ngày kết thúc (bấm lại ngày bắt đầu nếu thuê 1 ngày)"}
       </p>
+      <div className="mb-3 flex flex-wrap justify-center gap-1.5">
+        {[
+          { n: 1, label: "1 ngày" },
+          { n: 3, label: "3 ngày" },
+          { n: 7, label: "1 tuần" },
+          { n: 14, label: "2 tuần" },
+          { n: 30, label: "1 tháng" },
+        ]
+          .filter((o) => o.n >= minDays)
+          .map((o) => (
+            <button
+              key={o.n}
+              type="button"
+              onClick={() => quickPick(o.n)}
+              className="rounded-full border border-[#F1E4DC] bg-white px-3 py-1 text-xs font-medium text-[#55525F] hover:border-[#FF5428] hover:text-[#FF5428]"
+            >
+              {o.label}
+            </button>
+          ))}
+      </div>
+      {(minDaysHint || quickBlocked || bookedError) && (
+        <p className="mb-3 rounded-lg bg-amber-50 px-3 py-2 text-center text-xs text-amber-700">
+          {minDaysHint
+            ? `Món này cần thuê tối thiểu ${minDays} ngày, vui lòng chọn ngày kết thúc xa hơn.`
+            : quickBlocked
+              ? `Trong ${quickBlocked} ngày tính từ ${toDisplay(start || today)} đã có ngày bị đặt, hãy chọn ngày bắt đầu khác.`
+              : "Chưa tải được lịch đã đặt, ngày trống sẽ được kiểm tra lại khi bạn đặt thuê."}
+        </p>
+      )}
       <div className="grid grid-cols-7 gap-1 text-center text-xs text-[#737373] font-mono mb-1.5">
         {["CN", "T2", "T3", "T4", "T5", "T6", "T7"].map((d) => (
           <div key={d}>{d}</div>
@@ -2927,7 +3379,14 @@ function RentalCalendar({
         ))}
         {Array.from({ length: daysInMonth }, (_, i) => i + 1).map((d) => {
           const iso = isoDate(year, month, d)
-          const bk = isBooked(d)
+          const bk = isBooked(iso)
+          const past = iso < today
+          const rangeBlocked =
+            selecting === "end" &&
+            Boolean(start) &&
+            iso > start &&
+            rangeHasBookedDay(start, iso)
+          const unavailable = bk || past || rangeBlocked
           const isStart = iso === start
           const isEnd = iso === end
           const inR = isInRange(iso)
@@ -2935,14 +3394,17 @@ function RentalCalendar({
           return (
             <button
               key={d}
+              type="button"
               onClick={() => click(d)}
-              onMouseEnter={() => setHov(iso)}
+              onMouseEnter={() => setHov(unavailable ? null : iso)}
               onMouseLeave={() => setHov(null)}
-              disabled={bk}
+              disabled={unavailable}
               className={`h-9 flex items-center justify-center rounded-lg text-sm transition-all
                 ${
-                  bk
+                  bk || rangeBlocked
                     ? "bg-[#FF5428]/15 text-[#FF5428] line-through cursor-not-allowed opacity-60"
+                    : past
+                      ? "cursor-not-allowed text-[#B8B8B8]"
                     : "cursor-pointer"
                 }
                 ${isStart || isEnd ? "bg-[#FF5428] text-white font-bold" : ""}
@@ -2984,6 +3446,7 @@ function RentalCalendar({
 // ═══════════════════════════════════════════════════════════════════════════════
 // DETAIL SCREEN (A3)
 // ═══════════════════════════════════════════════════════════════════════════════
+
 function DetailScreen({
   item,
   reviews,
@@ -2995,18 +3458,33 @@ function DetailScreen({
   onAuthClick,
   onAddToCart,
   onOpenShop,
+  ownerItems = [],
 }: {
   item: Item
   reviews: Review[]
   user: User | null
   onBack: () => void
-  onCheckout: (item: Item, start: string, end: string) => void
+  onCheckout: (item: Item, start: string, end: string, pick?: RentPick) => void
   favorites: number[]
   onToggleFav: (id: number) => void
   onAuthClick: () => void
-  onAddToCart: (item: Item, start: string, end: string) => void
+  onAddToCart: (item: Item, start: string, end: string, pick?: RentPick) => void
   onOpenShop: (ownerId: number) => void
+  ownerItems?: Item[]
 }) {
+  // ---- Phân loại + số lượng ----
+  const { cal } = useItemCalendar(item.id)
+  const multi = isMulti(item)
+  const [variantId, setVariantId] = useState<number | null>(() => (multi ? null : unitOf(item).variant?.id ?? null))
+  const [qty, setQty] = useState(() => Math.max(1, item.minQuantity ?? 1))
+  useEffect(() => {
+    setVariantId(isMulti(item) ? null : unitOf(item).variant?.id ?? null)
+    setQty(Math.max(1, item.minQuantity ?? 1))
+  }, [item.id])
+  const unit = unitOf(item, variantId)
+  const needVariant = multi && variantId == null
+  const exchangeLocked = !!cal?.exchangeLocked
+  const pick: RentPick = { variantId: unit.variant?.id ?? null, qty }
   const [mainImg, setMainImg] = useState(0)
   const [lightbox, setLightbox] = useState(false)
   const [start, setStart] = useState("")
@@ -3016,11 +3494,15 @@ function DetailScreen({
   const [aiWarn, setAiWarn] = useState(false)
   const [msgOpen, setMsgOpen] = useState(false)
   const [msgSent, setMsgSent] = useState(false)
+  const [msgError, setMsgError] = useState("")
   const [msg, setMsg] = useState("")
-  const booked = BOOKED_DAYS[item.id] ?? []
   const days = daysBetween(start, end)
-  const rental = days * item.dailyPrice
-  const service = Math.round(rental * 0.05)
+  const feeRate = useServiceFeeRate()
+  const rental = days * unit.price * qty
+  const depositTotal = unit.deposit * qty
+  const service = Math.round(rental * feeRate)
+  const left = remainingInRange(cal ?? null, pick.variantId, start, end)
+  const notEnough = left != null && left < qty
   const itemReviews = reviews.filter((r) => r.itemId === item.id)
   const availabilityLabel = {
     available: "Còn hàng",
@@ -3028,16 +3510,19 @@ function DetailScreen({
     unavailable: "Hết hàng",
   }[item.availability]
 
+  // Kiểm tra lịch thật với máy chủ (có thể vừa có người đặt trong lúc bạn đang xem)
   function checkAI() {
-    if (!start) return
+    if (!start || !end) return
     setAiLoading(true)
     setAiChecked(false)
-    setTimeout(() => {
-      const d = +start.split("-")[2]
-      setAiWarn(booked.includes(d) || booked.includes(d + 1))
-      setAiChecked(true)
-      setAiLoading(false)
-    }, 800)
+    api.items
+      .bookedDates(item.id)
+      .then((dates) => setAiWarn(dates.some((d) => d >= start && d <= end) || notEnough))
+      .catch(() => setAiWarn(false))
+      .finally(() => {
+        setAiChecked(true)
+        setAiLoading(false)
+      })
   }
 
   return (
@@ -3105,6 +3590,7 @@ function DetailScreen({
                   <button
                     key={i}
                     aria-label={`Xem ảnh ${i + 1}`}
+                    aria-pressed={mainImg === i}
                     onClick={() => setMainImg(i)}
                     className={`detail-gallery-thumbnail w-16 h-16 rounded-xl overflow-hidden border-2 transition-all ${
                       mainImg === i
@@ -3128,10 +3614,14 @@ function DetailScreen({
               className="fixed inset-0 z-50 bg-black/90 flex items-center justify-center"
               onClick={() => setLightbox(false)}
             >
-              <button className="absolute top-4 right-4 text-white text-2xl w-10 h-10 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center">
+              <button
+                aria-label="Đóng ảnh"
+                className="absolute top-4 right-4 text-white text-2xl w-10 h-10 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center"
+              >
                 ✕
               </button>
               <button
+                aria-label="Ảnh trước"
                 className="absolute left-4 text-white text-3xl w-12 h-12 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center"
                 onClick={(e) => {
                   e.stopPropagation()
@@ -3149,6 +3639,7 @@ function DetailScreen({
                 onClick={(e) => e.stopPropagation()}
               />
               <button
+                aria-label="Ảnh tiếp theo"
                 className="absolute right-4 text-white text-3xl w-12 h-12 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center"
                 onClick={(e) => {
                   e.stopPropagation()
@@ -3161,6 +3652,8 @@ function DetailScreen({
                 {item.images.map((_, i) => (
                   <button
                     key={i}
+                    aria-label={`Xem ảnh ${i + 1}`}
+                    aria-pressed={i === mainImg}
                     onClick={(e) => {
                       e.stopPropagation()
                       setMainImg(i)
@@ -3196,7 +3689,20 @@ function DetailScreen({
                   )}
                 </div>
                 <p className="text-xs text-[#737373]">
-                  Phản hồi trong ~2 giờ · Tỷ lệ tích cực 98%
+                  {(() => {
+                    const mine = ownerItems.filter((i) => i.ownerId === item.ownerId)
+                    const listed = mine.filter((i) => i.status === "active").length || 1
+                    const reviewTotal = mine.reduce((sum, i) => sum + (i.reviewCount || 0), 0)
+                    const avg =
+                      reviewTotal > 0
+                        ? mine.reduce((sum, i) => sum + (i.rating || 0) * (i.reviewCount || 0), 0) / reviewTotal
+                        : 0
+                    return `${listed} sản phẩm đang cho thuê · ${
+                      reviewTotal > 0
+                        ? `★ ${avg.toLocaleString("vi-VN", { maximumFractionDigits: 1 })} (${reviewTotal} đánh giá)`
+                        : "Chưa có đánh giá"
+                    }`
+                  })()}
                 </p>
               </div>
             </div>
@@ -3234,16 +3740,31 @@ function DetailScreen({
             </div>
             <div className="grid grid-cols-2 gap-4 mt-5 pt-5 border-t border-[#EBEBEB]">
               <div>
-                <p className="label mb-1">GIÁ / NGÀY</p>
+                <p className="label mb-1">GIÁ / NGÀY{needVariant ? " (TỪ)" : ""}</p>
                 <p className="font-mono text-[#FF5428] font-bold text-xl">
-                  {fmt(item.dailyPrice)}
+                  {fmt(unit.price)}
                 </p>
               </div>
               <div>
                 <p className="label mb-1">ĐẶT CỌC</p>
                 <p className="font-mono text-[#1A1A1A] font-bold text-xl">
-                  {fmt(item.deposit)}
+                  {fmt(unit.deposit)}
                 </p>
+              </div>
+              {(multi || (item.totalQuantity ?? 1) > 1) && (
+                <div className="col-span-2">
+                  <p className="label mb-1">SỐ LƯỢNG</p>
+                  <p className="text-sm text-[#4A4A4A]">
+                    {multi
+                      ? (item.variants ?? []).filter((v) => !v.hidden).map((v) => `${v.name}: ${v.quantity} cái`).join(" · ")
+                      : `${item.totalQuantity} cái`}
+                    {(item.minQuantity ?? 1) > 1 && ` · thuê tối thiểu ${item.minQuantity}`}
+                  </p>
+                </div>
+              )}
+              <div className="col-span-2">
+                <p className="label mb-1">GIAO NHẬN</p>
+                <p className="text-sm text-[#4A4A4A]">🚚 {deliverySummary(item)}</p>
               </div>
             </div>
           </div>
@@ -3257,13 +3778,16 @@ function DetailScreen({
                 Chọn ngày thuê
               </h2>
               <span className="text-xs font-mono text-[#7B9E87] bg-[#7B9E87]/10 px-2.5 py-1 rounded-full">
-                ✦ AI dự đoán
+                Lịch trống thực tế
               </span>
             </div>
             <RentalCalendar
               itemId={item.id}
               start={start}
               end={end}
+              cal={cal}
+              variantId={pick.variantId}
+              qty={qty}
               onSelect={(s, e) => {
                 setStart(s)
                 setEnd(e)
@@ -3281,7 +3805,7 @@ function DetailScreen({
                   disabled={aiLoading}
                   className="text-xs text-[#FF5428] font-medium flex items-center gap-1 hover:underline disabled:opacity-50"
                 >
-                  {aiLoading ? <Spinner sm /> : "✦"} Kiểm tra AI
+                  {aiLoading ? <Spinner sm /> : "✓"} Kiểm tra lại lịch
                 </button>
               </div>
             )}
@@ -3296,20 +3820,20 @@ function DetailScreen({
                 {aiWarn ? (
                   <>
                     <p className="font-semibold text-amber-800 mb-1">
-                      ⚠️ Ngày này thường hết chỗ sớm!
+                      ⚠️ Vừa có người đặt trùng ngày
                     </p>
                     <p className="text-amber-700 text-xs">
-                      Lịch sử đặt thuê &gt;80%. Cuối tuần thường kín trước 3–5
-                      ngày.
+                      Một số ngày trong khoảng bạn chọn đã được đặt. Vui lòng tải lại
+                      trang và chọn khoảng ngày khác.
                     </p>
                   </>
                 ) : (
                   <>
                     <p className="font-semibold text-emerald-800 mb-1">
-                      ✓ Khả năng còn hàng cao
+                      ✓ Các ngày này đang trống
                     </p>
                     <p className="text-emerald-700 text-xs">
-                      AI xác nhận khoảng ngày này có tỷ lệ đặt thấp. Đặt ngay!
+                      Đã kiểm tra với hệ thống: chưa ai đặt khoảng ngày này.
                     </p>
                   </>
                 )}
@@ -3409,11 +3933,12 @@ function DetailScreen({
                 <span>{item.category}</span>
               </div>
               <div className="detail-price-row">
-                <strong>{fmt(item.dailyPrice)}</strong>
-                <span>/ ngày</span>
+                <strong>{fmt(unit.price)}</strong>
+                <span>/ ngày{(item.totalQuantity ?? 1) > 1 || multi ? " / cái" : ""}</span>
               </div>
               <p className="detail-deposit-note">
-                Đặt cọc hoàn trả: {fmt(item.deposit)}
+                Đặt cọc hoàn trả: {fmt(unit.deposit)}
+                {(item.totalQuantity ?? 1) > 1 || multi ? " / cái" : ""}
               </p>
               {item.tags.length > 0 && (
                 <div className="detail-feature-list">
@@ -3425,6 +3950,22 @@ function DetailScreen({
                 </div>
               )}
             </div>
+            {exchangeLocked && (
+              <div role="alert" className="mb-4 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-3 text-sm text-amber-800">
+                <b>Món này đang trong một giao dịch trao đổi</b>, tạm thời chưa cho thuê. Bạn quay lại sau khi giao dịch kết thúc nhé.
+              </div>
+            )}
+            <VariantPicker
+              item={item}
+              variantId={variantId}
+              qty={qty}
+              remaining={left}
+              onChange={(v, q) => {
+                setVariantId(v)
+                setQty(q)
+                setAiChecked(false)
+              }}
+            />
             <div className="flex items-baseline gap-2 mb-4">
               <h2 className="font-display text-lg text-[#10233E]">
                 Chọn thời gian thuê
@@ -3462,32 +4003,32 @@ function DetailScreen({
             </div>
             <div className="detail-total-row">
               <strong>Tổng tiền thuê</strong>
-              <span>{fmt(rental + item.deposit + service)}</span>
+              <span>{fmt(rental + depositTotal + service)}</span>
             </div>
             <p className="detail-total-note">
               {start && end
-                ? `${days} ngày × ${fmt(item.dailyPrice)} + đặt cọc + phí dịch vụ`
+                ? `${days} ngày × ${fmt(unit.price)}${qty > 1 ? ` × ${qty} cái` : ""} + đặt cọc + phí dịch vụ`
                 : "Chọn ngày thuê để xem chi phí"}
             </p>
             <div className="border-t border-[#EBEBEB] pt-4 space-y-2 text-sm mb-4">
               <div className="flex justify-between">
                 <span className="text-[#4A4A4A]">
-                  {fmt(item.dailyPrice)} × {days} ngày
+                  {fmt(unit.price)} × {days} ngày{qty > 1 ? ` × ${qty}` : ""}
                 </span>
                 <span className="font-mono">{fmt(rental)}</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-[#4A4A4A]">Đặt cọc (hoàn trả)</span>
-                <span className="font-mono">{fmt(item.deposit)}</span>
+                <span className="text-[#4A4A4A]">Đặt cọc (hoàn trả){qty > 1 ? ` × ${qty}` : ""}</span>
+                <span className="font-mono">{fmt(depositTotal)}</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-[#4A4A4A]">Phí dịch vụ (5%)</span>
+                <span className="text-[#4A4A4A]">Phí dịch vụ ({feePct(feeRate)})</span>
                 <span className="font-mono">{fmt(service)}</span>
               </div>
               <div className="flex justify-between font-semibold border-t border-[#EBEBEB] pt-2">
                 <span>Tổng</span>
                 <span className="font-mono text-[#FF5428]">
-                  {fmt(rental + item.deposit + service)}
+                  {fmt(rental + depositTotal + service)}
                 </span>
               </div>
             </div>
@@ -3497,16 +4038,22 @@ function DetailScreen({
                   onAuthClick()
                   return
                 }
-                if (start && end) onCheckout(item, start, end)
+                if (start && end && !needVariant && !notEnough && !exchangeLocked) onCheckout(item, start, end, pick)
               }}
-              disabled={!start || !end}
+              disabled={!start || !end || needVariant || notEnough || exchangeLocked}
               className="btn-primary w-full disabled:opacity-40"
             >
               {!user
                 ? "Đăng nhập để đặt thuê"
-                : !start || !end
-                  ? "Chọn ngày trên lịch"
-                  : "Thuê ngay →"}
+                : exchangeLocked
+                  ? "Đang trong giao dịch trao đổi"
+                  : needVariant
+                  ? `Chọn ${(item.variantLabel || "phân loại").toLowerCase()}`
+                  : !start || !end
+                    ? "Chọn ngày trên lịch"
+                    : notEnough
+                      ? `Chỉ còn ${left} cái trong ngày này`
+                      : "Thuê ngay →"}
             </button>
             <button
               onClick={() => {
@@ -3514,9 +4061,9 @@ function DetailScreen({
                   onAuthClick()
                   return
                 }
-                if (start && end) onAddToCart(item, start, end)
+                if (start && end && !needVariant && !notEnough && !exchangeLocked) onAddToCart(item, start, end, pick)
               }}
-              disabled={!start || !end}
+              disabled={!start || !end || needVariant || notEnough || exchangeLocked}
               className="w-full mt-2 border border-[#FF5428] text-[#FF5428] rounded-xl py-2.5 text-sm font-semibold hover:bg-[#FFF3EE] disabled:opacity-40"
             >
               🛒 Thêm vào giỏ
@@ -3559,6 +4106,7 @@ function DetailScreen({
             placeholder="Xin chào, tôi muốn hỏi về..."
             className="input w-full resize-none mb-4"
           />
+          {msgError && <p role="alert" className="-mt-2 mb-3 text-sm text-red-600">{msgError}</p>}
           <div className="flex gap-3">
             <button
               onClick={() => setMsgOpen(false)}
@@ -3576,7 +4124,7 @@ function DetailScreen({
                   setMsgOpen(false)
                   setMsg("")
                 } catch (e: any) {
-                  alert(e.message)
+                  setMsgError(e?.message || "Không gửi được tin nhắn")
                 }
               }}
               disabled={!msg}
@@ -3594,116 +4142,534 @@ function DetailScreen({
 // ═══════════════════════════════════════════════════════════════════════════════
 // CHECKOUT (A4)
 // ═══════════════════════════════════════════════════════════════════════════════
+// Phuong thuc "Chuyen khoan ngan hang" -> thanh toan that qua QR SePay (cho tien ve).
+// Cac phuong thuc con lai van la gia lap (coi nhu thanh toan thanh cong).
+const QR_PAYMENT_METHOD = "bank"
+
+// ─── Giao nhận: chủ đồ tự đặt phí giao, người thuê chọn tự lấy hoặc giao tận nơi ───
+// Server (RentalService) tính lại phí y hệt, số ở đây chỉ để hiển thị.
+type DeliveryOptions = {
+  deliveryEnabled?: boolean
+  deliveryFee?: number
+  freeSameDistrict?: boolean
+  freeDeliveryMin?: number | null
+}
+type DeliveryForm = {
+  deliveryEnabled: boolean
+  deliveryFee: string
+  freeSameDistrict: boolean
+  freeDeliveryMin: string
+}
+/** Giao & nhận lại tận nơi = 2 chiều */
+const DELIVERY_LEGS = 2
+const deliveryOf = (item: Item) => item as Item & DeliveryOptions
+
+function normDistrict(s?: string | null): string {
+  if (!s) return ""
+  let n = s
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/đ/g, "d")
+    .replace(/Đ/g, "D")
+    .toLowerCase()
+    .trim()
+  // Bỏ tiền tố quận/huyện… (phải có dấu chấm, khoảng trắng hoặc số phía sau), rồi "q1"/"q.1" -> "1"
+  n = n.replace(/^(quan|huyen|thi xa|thanh pho|tp)(\.|\s+|(?=\d))\s*/, "")
+  n = n.replace(/^q\.?\s*(?=\d)/, "")
+  return n.replace(/[^a-z0-9]/g, "")
+}
+
+function calcDeliveryFee(
+  item: Item,
+  rentalFee: number,
+  district: string,
+): { fee: number; freeReason: string | null } {
+  const d = deliveryOf(item)
+  const perLeg = d.deliveryFee ?? 0
+  if (perLeg <= 0) return { fee: 0, freeReason: null }
+  const home = normDistrict(item.district)
+  if (d.freeSameDistrict && home && home === normDistrict(district))
+    return { fee: 0, freeReason: "cùng quận" }
+  if (d.freeDeliveryMin && d.freeDeliveryMin > 0 && rentalFee >= d.freeDeliveryMin)
+    return { fee: 0, freeReason: `tiền thuê từ ${fmt(d.freeDeliveryMin)}` }
+  return { fee: perLeg * DELIVERY_LEGS, freeReason: null }
+}
+
+function deliveryFormFrom(item?: Item): DeliveryForm {
+  const d = item ? deliveryOf(item) : ({} as DeliveryOptions)
+  return {
+    deliveryEnabled: !!d.deliveryEnabled,
+    deliveryFee: d.deliveryFee ? String(d.deliveryFee) : "",
+    freeSameDistrict: !!d.freeSameDistrict,
+    freeDeliveryMin: d.freeDeliveryMin ? String(d.freeDeliveryMin) : "",
+  }
+}
+
+function deliveryPayload(f: DeliveryForm): DeliveryOptions {
+  return {
+    deliveryEnabled: f.deliveryEnabled,
+    deliveryFee: f.deliveryEnabled ? Math.max(0, Number(f.deliveryFee) || 0) : 0,
+    freeSameDistrict: f.deliveryEnabled && f.freeSameDistrict,
+    freeDeliveryMin: f.deliveryEnabled ? Math.max(0, Number(f.freeDeliveryMin) || 0) : 0,
+  }
+}
+
+/** Mô tả ngắn cấu hình giao nhận của một món (dùng ở trang chi tiết). */
+function deliverySummary(item: Item): string {
+  const d = deliveryOf(item)
+  if (!d.deliveryEnabled) return "Chỉ tự đến lấy"
+  const parts = [
+    (d.deliveryFee ?? 0) > 0
+      ? `Giao tận nơi ${fmt(d.deliveryFee ?? 0)}/chiều`
+      : "Giao tận nơi miễn phí",
+  ]
+  if ((d.deliveryFee ?? 0) > 0 && d.freeSameDistrict) parts.push("miễn phí cùng quận")
+  if ((d.deliveryFee ?? 0) > 0 && d.freeDeliveryMin)
+    parts.push(`miễn phí khi tiền thuê từ ${fmt(d.freeDeliveryMin)}`)
+  return parts.join(" · ")
+}
+
+function DeliverySettings({
+  value,
+  onChange,
+}: {
+  value: DeliveryForm
+  onChange: (v: DeliveryForm) => void
+}) {
+  const set = (patch: Partial<DeliveryForm>) => onChange({ ...value, ...patch })
+  return (
+    <div className="sm:col-span-2 rounded-xl border border-[#EBEBEB] bg-[#FAFAFA] p-4 space-y-3">
+      <p className="text-xs font-mono text-[#737373]">GIAO NHẬN</p>
+      <div className="grid gap-2 sm:grid-cols-2">
+        {[
+          { on: false, title: "Chỉ cho tự đến lấy", sub: "Người thuê tự đến lấy và tự mang trả" },
+          { on: true, title: "Cho giao tận nơi", sub: "Bạn giao đồ và đến nhận lại, thu phí giao" },
+        ].map((o) => (
+          <button
+            key={String(o.on)}
+            type="button"
+            onClick={() => set({ deliveryEnabled: o.on })}
+            className={`rounded-xl border px-3 py-2.5 text-left text-sm ${
+              value.deliveryEnabled === o.on
+                ? "border-[#FF5428] bg-[#FFF7F4]"
+                : "border-[#E2E2E2] bg-white"
+            }`}
+          >
+            <span className="block font-semibold text-[#1A1A1A]">{o.title}</span>
+            <span className="block text-xs text-[#737373]">{o.sub}</span>
+          </button>
+        ))}
+      </div>
+      {value.deliveryEnabled && (
+        <>
+          <Field
+            label="PHÍ GIAO MỖI CHIỀU (₫), để 0 nếu giao miễn phí"
+            value={value.deliveryFee}
+            onChange={(v) => set({ deliveryFee: v })}
+            type="number"
+            placeholder="30000"
+          />
+          <p className="text-xs text-[#737373]">
+            Người thuê chọn giao tận nơi sẽ trả {DELIVERY_LEGS} chiều (giao đến và nhận lại):{" "}
+            <b>{fmt((Number(value.deliveryFee) || 0) * DELIVERY_LEGS)}</b>. Phí giao được
+            giải ngân cho bạn cùng tiền thuê, nền tảng không thu phí dịch vụ trên khoản này.
+          </p>
+          <label className="flex items-center gap-2 text-sm text-[#4A4A4A]">
+            <input
+              type="checkbox"
+              checked={value.freeSameDistrict}
+              onChange={(e) => set({ freeSameDistrict: e.target.checked })}
+              className="h-4 w-4 accent-[#FF5428]"
+            />
+            Miễn phí giao khi người thuê ở cùng quận/huyện với món đồ
+          </label>
+          <Field
+            label="MIỄN PHÍ GIAO KHI TIỀN THUÊ TỪ (₫), để trống nếu không áp dụng"
+            value={value.freeDeliveryMin}
+            onChange={(v) => set({ freeDeliveryMin: v })}
+            type="number"
+            placeholder="1000000"
+          />
+        </>
+      )}
+    </div>
+  )
+}
+
+/** Một món trong đơn thanh toán (từ trang chi tiết: 1 món; từ giỏ hàng: nhiều món) */
+export interface CheckoutLine {
+  item: Item
+  start: string
+  end: string
+  pick?: RentPick
+  cartItemId?: number
+}
+
 function CheckoutScreen({
-  item,
-  start,
-  end,
+  lines,
   user,
   onConfirm,
   onBack,
 }: {
-  item: Item
-  start: string
-  end: string
+  lines: CheckoutLine[]
   user: User
-  onConfirm: (r: Rental) => void
+  /** Nhận tất cả đơn vừa tạo (nhiều món = nhiều đơn, chung một lần thanh toán) */
+  onConfirm: (r: Rental[]) => void
   onBack: () => void
 }) {
+  const { item, start, end } = lines[0]
+  const multi = lines.length > 1
   const [payMethod, setPayMethod] = useState("momo")
+  const [submitError, setSubmitError] = useState("")
+  // Chờ quét QR: id = mã đơn (1 món) hoặc mã nhóm G-... (nhiều món)
+  const [qrPay, setQrPay] = useState<{ id: string; rentals: Rental[] } | null>(null)
   const [agree, setAgree] = useState(false)
   const [termsOpen, setTermsOpen] = useState(false)
   const [loading, setLoading] = useState(false)
   const [eventType, setEventType] = useState("")
-  const days = daysBetween(start, end)
-  const rentalFee = days * item.dailyPrice
-  const serviceFee = Math.round(rentalFee * 0.05)
-  const total = rentalFee + item.deposit + serviceFee
+  const [recipientName, setRecipientName] = useState(user.name ?? "")
+  const [recipientPhone, setRecipientPhone] = useState(user.phone ?? "")
+  const phoneValid = /^(0|\+84)\d{9}$/.test(
+    (recipientPhone ?? "").replace(/[\s.-]/g, ""),
+  )
+  const [address, setAddress] = useState("")
+  const [note, setNote] = useState("")
+  const deliverable = lines.filter((l) => !!deliveryOf(l.item).deliveryEnabled).length
+  const canDeliver = deliverable > 0
+  const [deliveryMethod, setDeliveryMethod] = useState<"pickup" | "delivery">(
+    canDeliver ? "delivery" : "pickup",
+  )
+  const [recipientDistrict, setRecipientDistrict] = useState("")
+  const isDelivery = canDeliver && deliveryMethod === "delivery"
+  const feeRate = useServiceFeeRate()
+  // Tính từng món như máy chủ (phí dịch vụ làm tròn theo từng đơn), rồi cộng lại
+  const calc = lines.map((l) => {
+    const unit = unitOf(l.item, l.pick?.variantId)
+    const qty = Math.max(1, l.pick?.qty ?? l.item.minQuantity ?? 1)
+    const days = daysBetween(l.start, l.end)
+    const rentalFee = days * unit.price * qty
+    const del = isDelivery && !!deliveryOf(l.item).deliveryEnabled
+    const { fee, freeReason } = del ? calcDeliveryFee(l.item, rentalFee, recipientDistrict) : { fee: 0, freeReason: null }
+    return {
+      ...l,
+      unit,
+      qty,
+      days,
+      rentalFee,
+      deposit: unit.deposit * qty,
+      serviceFee: Math.round(rentalFee * feeRate),
+      del,
+      deliveryFee: fee,
+      freeReason,
+      label: variantText(unit.name, qty, l.item.variantLabel),
+    }
+  })
+  const { unit, qty, days, label: pickLabel } = calc[0]
+  const sum = (f: (c: (typeof calc)[number]) => number) => calc.reduce((s, c) => s + f(c), 0)
+  const rentalFee = sum((c) => c.rentalFee)
+  const depositTotal = sum((c) => c.deposit)
+  const serviceFee = sum((c) => c.serviceFee)
+  const deliveryFee = sum((c) => c.deliveryFee)
+  const freeReason = multi ? null : calc[0].freeReason
+  const total = rentalFee + depositTotal + serviceFee + deliveryFee
+  const addressOk = !isDelivery || (!!address.trim() && !!recipientDistrict.trim())
+  const pickupPlace = multi
+    ? "địa chỉ của từng chủ đồ"
+    : [item.district, item.city].filter(Boolean).join(", ") || "địa chỉ của chủ đồ"
 
   async function handleConfirm() {
-    if (!agree) return
+    if (
+      !agree ||
+      !recipientName.trim() ||
+      !phoneValid ||
+      !addressOk
+    )
+      return
     setLoading(true)
     try {
+      if (multi) {
+        const res = await api.rentals.batch({
+          lines: calc.map((c) => ({
+            itemId: c.item.id,
+            variantId: c.unit.variant?.id ?? null,
+            quantity: c.qty,
+            startDate: c.start,
+            endDate: c.end,
+          })),
+          paymentMethod: payMethod,
+          eventType: eventType || "Không xác định",
+          recipientName: recipientName.trim(),
+          recipientPhone: recipientPhone.replace(/[\s.-]/g, ""),
+          recipientAddress: isDelivery ? address.trim() : "",
+          deliveryMethod: isDelivery ? "delivery" : "pickup",
+          recipientDistrict: isDelivery ? recipientDistrict.trim() : undefined,
+        })
+        if (payMethod === QR_PAYMENT_METHOD) setQrPay({ id: res.groupId, rentals: res.rentals })
+        else onConfirm(res.rentals)
+        return
+      }
       const rental = await api.rentals.create({
         itemId: item.id,
+        variantId: unit.variant?.id ?? null,
+        quantity: qty,
         startDate: start,
         endDate: end,
         paymentMethod: payMethod,
         eventType: eventType || "Không xác định",
-      })
-      onConfirm(rental)
+        recipientName: recipientName.trim(),
+        recipientPhone: recipientPhone.replace(/[\s.-]/g, ""),
+        recipientAddress: isDelivery ? address.trim() : "",
+        note: note.trim(),
+        deliveryMethod: isDelivery ? "delivery" : "pickup",
+        recipientDistrict: isDelivery ? recipientDistrict.trim() : undefined,
+      } as Parameters<typeof api.rentals.create>[0])
+      if (payMethod === QR_PAYMENT_METHOD) {
+        // Don da tao (cho thanh toan) -> hien QR, chi chuyen trang khi tien ve
+        setQrPay({ id: rental.id, rentals: [rental] })
+      } else {
+        onConfirm([rental])
+      }
     } catch (err: any) {
-      alert(err.message)
+      setSubmitError(err?.message || "Không tạo được đơn, vui lòng thử lại")
     } finally {
-      // hoac dung addToast neu truyen xuong
       setLoading(false)
     }
   }
 
+  if (qrPay) {
+    return (
+      <div className="checkout-screen min-h-screen bg-[linear-gradient(125deg,#f1f8fd_0%,#f8fbff_58%,#f0f7fc_100%)] px-4 py-10">
+        <h1 className="mb-2 text-center font-display text-2xl font-bold text-[#0b1830]">
+          {qrPay.rentals.length > 1 ? `Thanh toán ${qrPay.rentals.length} đơn (nhóm ${qrPay.id})` : `Thanh toán đơn ${qrPay.id}`}
+        </h1>
+        {qrPay.rentals.length > 1 && (
+          <p className="mb-6 text-center text-sm text-[#60718b]">
+            Một lần chuyển khoản cho cả {qrPay.rentals.length} đơn: {qrPay.rentals.map((r) => r.id).join(", ")}
+          </p>
+        )}
+        <SepayQrPayment
+          rentalId={qrPay.id}
+          onPaid={() => onConfirm(qrPay.rentals)}
+          onCancel={() => setQrPay(null)}
+        />
+      </div>
+    )
+  }
+
   return (
-    <div className="min-h-screen bg-[#F5F5F5]">
-      <div className="max-w-3xl mx-auto px-6 py-10">
-        <button
+    <div className="checkout-screen min-h-screen bg-[radial-gradient(ellipse_at_68%_5%,rgba(255,255,255,0.96),transparent_43%),linear-gradient(125deg,#f1f8fd_0%,#f8fbff_58%,#f0f7fc_100%)]">
+      <div className="checkout-shell mx-auto max-w-7xl px-4 py-7 sm:px-7 lg:px-8 lg:py-9">
+        <Button
+          variant="ghost"
           onClick={onBack}
-          className="flex items-center gap-2 text-sm text-[#4A4A4A] hover:text-[#FF5428] mb-6 transition-colors"
+          className="checkout-back mb-5 inline-flex items-center gap-2 text-sm font-medium text-[#60718b] transition-colors hover:text-[#ff5428]"
         >
           ← Quay lại
-        </button>
-        <h1 className="font-display text-3xl text-[#1A1A1A] mb-7">
-          Xác nhận đặt thuê
-        </h1>
+        </Button>
+        <div className="checkout-header mb-7">
+          <h1 className="font-display text-3xl font-bold tracking-tight text-[#0b1830] sm:text-4xl">
+            Thanh toán và xác nhận
+          </h1>
+          <p className="mt-1 text-sm text-[#718098] sm:text-base">
+            Hoàn tất thông tin để nhận đồ và bắt đầu trải nghiệm ngay!
+          </p>
+        </div>
 
-        <div className="grid md:grid-cols-[1fr_320px] gap-6">
-          <div className="space-y-5">
-            {/* Item summary */}
-            <div className="bg-white rounded-2xl border border-[#EBEBEB] p-5 flex gap-4">
-              <img
-                src={item.images[0]}
-                alt={item.title}
-                className="w-20 h-20 object-cover rounded-xl bg-[#F0F0F0] shrink-0"
-              />
-              <div>
-                <p className="text-xs font-mono text-[#737373]">
-                  {item.category}
-                </p>
-                <h3 className="font-display text-[#1A1A1A] text-lg leading-snug">
-                  {item.title}
-                </h3>
-                <p className="text-xs text-[#737373] mt-1">
-                  📍 {item.city} · Chủ: {item.ownerName}
-                </p>
-              </div>
+        <div className="checkout-layout grid items-start gap-6 lg:grid-cols-[minmax(0,1.35fr)_minmax(360px,0.9fr)] xl:gap-8">
+          <div className="checkout-sections space-y-4">
+            <div className="checkout-stepper relative grid grid-cols-3 items-start px-2 pb-1 text-center">
+              {([
+                ["1", "Thông tin nhận đồ", true],
+                ["2", "Thanh toán", false],
+                ["3", "Xác nhận", false],
+              ] as const).map(([step, label, active]) => (
+                <div key={step} className="relative flex flex-col items-center">
+                  <span
+                    className={`relative z-10 grid h-8 w-8 place-items-center rounded-full text-sm font-semibold ${
+                      active
+                        ? "bg-[#ff5428] text-white shadow-[0_4px_10px_rgba(255,84,40,0.25)]"
+                        : "bg-[#e2eaf3] text-[#64758e]"
+                    }`}
+                  >
+                    {step}
+                  </span>
+                  <span
+                    className={`mt-2 text-xs font-medium sm:text-sm ${
+                      active ? "text-[#f04c27]" : "text-[#718098]"
+                    }`}
+                  >
+                    {label}
+                  </span>
+                </div>
+              ))}
+              <div className="pointer-events-none absolute left-[17%] right-[17%] top-4 z-0 hidden h-px bg-[#dce5ef] sm:block" />
             </div>
 
-            {/* Dates */}
-            <div className="bg-white rounded-2xl border border-[#EBEBEB] p-5">
-              <h3 className="font-semibold text-[#1A1A1A] mb-3">
-                Thời gian thuê
-              </h3>
-              <div className="grid grid-cols-3 gap-3 text-sm">
-                <div className="bg-[#F5F5F5] rounded-xl p-3 text-center">
-                  <p className="label mb-1">BẮT ĐẦU</p>
-                  <p className="font-semibold">{toDisplay(start)}</p>
+            <section className="checkout-card rounded-2xl border border-white bg-white/95 p-4 shadow-[0_6px_20px_rgba(29,57,79,0.055)] sm:p-6">
+              <h2 className="mb-4 font-display text-xl font-semibold text-[#101b34]">
+                1. Thông tin nhận đồ
+              </h2>
+              <div className="mb-4 grid gap-2 sm:grid-cols-2">
+                {(
+                  [
+                    {
+                      key: "pickup",
+                      title: "Tự đến lấy & tự mang trả",
+                      sub: `Miễn phí · tại ${pickupPlace}`,
+                      disabled: false,
+                    },
+                    {
+                      key: "delivery",
+                      title: "Giao & nhận lại tận nơi",
+                      sub: !canDeliver
+                        ? multi ? "Chưa món nào nhận giao tận nơi" : "Chủ đồ chưa nhận giao tận nơi"
+                        : multi
+                          ? deliverable === lines.length
+                            ? "Tất cả các món đều giao tận nơi"
+                            : `${deliverable}/${lines.length} món giao tận nơi, còn lại tự đến lấy`
+                          : deliverySummary(item),
+                      disabled: !canDeliver,
+                    },
+                  ] as const
+                ).map((o) => (
+                  <button
+                    key={o.key}
+                    type="button"
+                    disabled={o.disabled}
+                    aria-pressed={deliveryMethod === o.key}
+                    onClick={() => setDeliveryMethod(o.key)}
+                    className={`rounded-xl border px-3.5 py-3 text-left text-sm transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                      (o.key === "delivery" ? isDelivery : !isDelivery)
+                        ? "border-[#ff8c70] bg-[#fff7f4]"
+                        : "border-[#dce5ef] bg-white"
+                    }`}
+                  >
+                    <span className="block font-semibold text-[#14233e]">{o.title}</span>
+                    <span className="mt-0.5 block text-xs text-[#718098]">{o.sub}</span>
+                  </button>
+                ))}
+              </div>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <label className="sm:col-span-2">
+                  <span className="mb-1.5 block text-xs font-medium text-[#60718b]">
+                    Họ và tên người nhận <span className="text-[#ff5428]">*</span>
+                  </span>
+                  <Input
+                    type="text"
+                    autoComplete="name"
+                    required
+                    value={recipientName}
+                    onChange={(e) => setRecipientName(e.target.value)}
+                    placeholder="Nhập họ và tên người nhận"
+                    className="checkout-control h-12 w-full rounded-xl border border-[#dce5ef] bg-white px-4 text-sm text-[#14233e] outline-none transition placeholder:text-[#91a0b5] focus:border-[#ff8c70] focus:ring-4 focus:ring-[#ff5428]/10"
+                  />
+                </label>
+                {isDelivery && (
+                  <>
+                    <label className="sm:col-span-2">
+                      <span className="mb-1.5 block text-xs font-medium text-[#60718b]">
+                        Địa chỉ nhận đồ <span className="text-[#ff5428]">*</span>
+                      </span>
+                      <Textarea
+                        autoComplete="street-address"
+                        required
+                        value={address}
+                        onChange={(e) => setAddress(e.target.value)}
+                        rows={2}
+                        placeholder="Số nhà, đường, phường/xã"
+                        className="checkout-control w-full resize-y rounded-xl border border-[#dce5ef] bg-white px-4 py-3 text-sm text-[#14233e] outline-none transition placeholder:text-[#91a0b5] focus:border-[#ff8c70] focus:ring-4 focus:ring-[#ff5428]/10"
+                      />
+                    </label>
+                    <label className="sm:col-span-2">
+                      <span className="mb-1.5 block text-xs font-medium text-[#60718b]">
+                        Quận/huyện nhận đồ <span className="text-[#ff5428]">*</span>
+                        {item.city ? ` (${item.city})` : ""}
+                      </span>
+                      <Input
+                        type="text"
+                        required
+                        value={recipientDistrict}
+                        onChange={(e) => setRecipientDistrict(e.target.value)}
+                        placeholder={item.district ? `Ví dụ: ${item.district}` : "Ví dụ: Hà Đông"}
+                        className="checkout-control h-12 w-full rounded-xl border border-[#dce5ef] bg-white px-4 text-sm text-[#14233e] outline-none transition placeholder:text-[#91a0b5] focus:border-[#ff8c70] focus:ring-4 focus:ring-[#ff5428]/10"
+                      />
+                    </label>
+                  </>
+                )}
+                <label className="sm:col-span-2">
+                  <span className="mb-1.5 block text-xs font-medium text-[#60718b]">
+                    Số điện thoại <span className="text-[#ff5428]">*</span>
+                  </span>
+                  <Input
+                    type="tel"
+                    autoComplete="tel"
+                    required
+                    value={recipientPhone}
+                    onChange={(e) => setRecipientPhone(e.target.value)}
+                    placeholder="Số điện thoại liên hệ khi giao nhận"
+                    className="checkout-control h-12 w-full rounded-xl border border-[#dce5ef] bg-white px-4 text-sm text-[#14233e] outline-none transition placeholder:text-[#91a0b5] focus:border-[#ff8c70] focus:ring-4 focus:ring-[#ff5428]/10"
+                  />
+                  {recipientPhone.trim() && !phoneValid && (
+                    <span className="mt-1 block text-xs text-red-500">
+                      Số điện thoại chưa hợp lệ (ví dụ 0901234567)
+                    </span>
+                  )}
+                </label>
+              </div>
+              <div className="mt-4 flex gap-2 rounded-xl bg-[#edf6ff] px-3.5 py-3 text-xs leading-relaxed text-[#3472c5]">
+                <span aria-hidden="true">ⓘ</span>
+                <span>
+                  Vui lòng cung cấp thông tin chính xác để chủ đồ dễ dàng giao đồ
+                  đúng hẹn.
+                </span>
+              </div>
+            </section>
+
+            <section className="checkout-card rounded-2xl border border-white bg-white/95 p-4 shadow-[0_6px_20px_rgba(29,57,79,0.055)] sm:p-6">
+              <h2 className="mb-4 font-display text-xl font-semibold text-[#101b34]">
+                2. Thời gian thuê
+              </h2>
+              {multi ? (
+                <ul className="divide-y divide-[#eef2f6] rounded-xl border border-[#e4ebf3] bg-white">
+                  {calc.map((c, i) => (
+                    <li key={i} className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-sm">
+                      <span className="min-w-0 truncate font-medium text-[#14233e]">{c.item.title}</span>
+                      <span className="text-[#60718b]">
+                        {toDisplay(c.start)} – {toDisplay(c.end)} · {c.days} ngày
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+                <div className="rounded-xl border border-[#e4ebf3] bg-white p-3">
+                  <p className="mb-1 text-xs text-[#718098]">Ngày bắt đầu</p>
+                  <p className="font-semibold text-[#14233e]">
+                    {toDisplay(start)}
+                  </p>
                 </div>
-                <div className="bg-[#F5F5F5] rounded-xl p-3 text-center">
-                  <p className="label mb-1">KẾT THÚC</p>
-                  <p className="font-semibold">{toDisplay(end)}</p>
+                <div className="rounded-xl border border-[#e4ebf3] bg-white p-3">
+                  <p className="mb-1 text-xs text-[#718098]">Ngày kết thúc</p>
+                  <p className="font-semibold text-[#14233e]">
+                    {toDisplay(end)}
+                  </p>
                 </div>
-                <div className="bg-[#F5F5F5] rounded-xl p-3 text-center">
-                  <p className="label mb-1">SỐ NGÀY</p>
-                  <p className="font-semibold">{days}</p>
+                <div className="col-span-2 rounded-xl bg-[#f2f6fa] p-3 sm:col-span-1">
+                  <p className="mb-1 text-xs text-[#718098]">Số ngày thuê</p>
+                  <p className="font-semibold text-[#14233e]">{days} ngày</p>
                 </div>
               </div>
-            </div>
+              )}
+            </section>
 
-            {/* Event type */}
-            <div className="bg-white rounded-2xl border border-[#EBEBEB] p-5">
-              <label className="label mb-2 block">
-                LOẠI SỰ KIỆN (tùy chọn)
+            <section className="checkout-card rounded-2xl border border-white bg-white/95 p-4 shadow-[0_6px_20px_rgba(29,57,79,0.055)] sm:p-6">
+              <label className="mb-2 block text-xs font-medium text-[#60718b]">
+                Loại sự kiện <span className="font-normal">(tùy chọn)</span>
               </label>
-              <select
+              <Select
                 value={eventType}
                 onChange={(e) => setEventType(e.target.value)}
-                className="input w-full"
+                className="checkout-control input w-full"
               >
                 <option value="">-- Chọn sự kiện --</option>
                 {EVENT_TYPES.map((e) => (
@@ -3711,113 +4677,274 @@ function CheckoutScreen({
                     {e}
                   </option>
                 ))}
-              </select>
-            </div>
+              </Select>
+              <label className="mb-2 mt-4 block text-xs font-medium text-[#60718b]">
+                Ghi chú giao nhận <span className="font-normal">(tùy chọn)</span>
+              </label>
+              <Textarea
+                value={note}
+                onChange={(e) => setNote(e.target.value)}
+                rows={2}
+                placeholder="Thời gian nhận đồ hoặc lưu ý cho chủ đồ"
+                className="checkout-control w-full resize-y rounded-xl border border-[#dce5ef] bg-white px-4 py-3 text-sm text-[#14233e] outline-none transition placeholder:text-[#91a0b5] focus:border-[#ff8c70] focus:ring-4 focus:ring-[#ff5428]/10"
+              />
+            </section>
 
-            {/* Payment method */}
-            <div className="bg-white rounded-2xl border border-[#EBEBEB] p-5">
-              <h3 className="font-semibold text-[#1A1A1A] mb-3">
-                Phương thức thanh toán
-              </h3>
-              <div className="grid grid-cols-2 gap-2">
+            <section className="checkout-card rounded-2xl border border-white bg-white/95 p-4 shadow-[0_6px_20px_rgba(29,57,79,0.055)] sm:p-6">
+              <h2 className="font-display text-xl font-semibold text-[#101b34]">
+                3. Phương thức thanh toán
+              </h2>
+              <p className="mb-4 mt-1 text-sm text-[#718098]">
+                Chọn hình thức thanh toán phù hợp với bạn
+              </p>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-3">
                 {PAYMENT_METHODS.filter((pm) => pm.id !== "vnpay").map((pm) => (
                   <button
                     key={pm.id}
                     type="button"
+                    aria-pressed={payMethod === pm.id}
                     onClick={() => setPayMethod(pm.id)}
-                    className={`flex items-center gap-3 px-4 py-3 rounded-xl border-2 text-sm text-left transition-all ${
+                    className={`flex min-h-[68px] items-center gap-3 rounded-xl border px-3.5 py-3 text-left transition-all ${
                       payMethod === pm.id
-                        ? "border-[#FF5428] bg-[#FF5428]/5 text-[#FF5428]"
-                        : "border-[#E2E2E2] text-[#4A4A4A] hover:border-[#FF5428]/50"
+                        ? "border-[#ff5428] bg-[#fff7f4] text-[#f04c27] shadow-[0_3px_10px_rgba(255,84,40,0.08)]"
+                        : "border-[#e0e8f1] bg-white text-[#14233e] hover:border-[#ffb19e]"
                     }`}
                   >
-                    <span className="text-xl">{pm.icon}</span>
-                    <span className="font-medium leading-tight">
-                      {pm.label}
+                    <span className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-[#f0f5fb] text-xl">
+                      {pm.icon}
+                    </span>
+                    <span className="min-w-0">
+                      <span className="block text-sm font-semibold leading-tight">
+                        {pm.label}
+                      </span>
+                      <span className="mt-1 block text-[11px] text-[#718098]">
+                        {pm.id === "momo"
+                          ? "Thanh toán nhanh, an toàn"
+                          : pm.id === "atm"
+                            ? "Hỗ trợ tất cả ngân hàng"
+                            : pm.id === "intl"
+                              ? "Visa / Mastercard"
+                              : pm.id === "zalopay"
+                                ? "Thanh toán bằng ZaloPay"
+                                : pm.id === QR_PAYMENT_METHOD
+                                  ? "Quét QR · xác nhận tự động"
+                                  : "Chuyển khoản trực tiếp"}
+                      </span>
                     </span>
                     {payMethod === pm.id && (
-                      <span className="ml-auto font-mono text-xs">✓</span>
+                      <span className="ml-auto grid h-5 w-5 shrink-0 place-items-center rounded-full bg-[#ff5428] text-xs text-white">
+                        ✓
+                      </span>
                     )}
                   </button>
                 ))}
               </div>
-            </div>
-
-            {/* Escrow notice */}
-            <div className="bg-blue-50 border border-blue-200 rounded-2xl p-4 text-sm text-blue-800">
-              <p className="font-semibold mb-1">
-                🔒 Thanh toán qua Escrow — an toàn cho cả hai bên
-              </p>
-              <p className="text-xs">
-                Tiền của bạn được giữ tạm thời bởi nền tảng. Chỉ giải ngân cho
-                chủ sau khi bạn xác nhận đã nhận đồ. Tiền cọc hoàn trong 24–48h
-                sau khi trả đồ nguyên vẹn.
-              </p>
-            </div>
-
-            {/* Terms */}
-            <div className="bg-white rounded-2xl border border-[#EBEBEB] p-5">
-              <label className="flex items-start gap-3 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={agree}
-                  onChange={(e) => setAgree(e.target.checked)}
-                  className="mt-0.5 accent-[#FF5428] w-4 h-4"
-                />
-                <span className="text-sm text-[#4A4A4A]">
-                  Tôi đã đọc và đồng ý{" "}
-                  <button
-                    type="button"
-                    onClick={() => setTermsOpen(true)}
-                    className="text-[#FF5428] underline font-medium"
-                  >
-                    Điều khoản thuê đồ
-                  </button>{" "}
-                  — bao gồm trách nhiệm bồi thường, phí phạt trễ hạn và chính
-                  sách hoàn cọc.
-                </span>
-              </label>
-            </div>
+              <div className="mt-3 flex gap-3 rounded-xl border border-[#b8d7ff] bg-[#edf6ff] p-3.5 text-[#3472c5]">
+                <span aria-hidden="true" className="text-lg">🔒</span>
+                <div>
+                  <p className="text-sm font-semibold">
+                    Thanh toán qua Escrow — an toàn cho cả hai bên
+                  </p>
+                  <p className="mt-1 text-xs leading-relaxed">
+                    Tiền được giữ tạm thời bởi nền tảng và chỉ giải ngân cho chủ
+                    sau khi bạn xác nhận đã nhận đồ. Tiền cọc được hoàn lại sau
+                    khi trả đồ nguyên vẹn.
+                  </p>
+                </div>
+              </div>
+            </section>
           </div>
 
-          {/* Summary */}
-          <div className="bg-white rounded-2xl border border-[#EBEBEB] p-5 h-fit lg:sticky lg:top-24">
-            <h3 className="font-semibold text-[#1A1A1A] mb-4">Tổng chi phí</h3>
-            <div className="space-y-3 text-sm mb-5">
-              <div className="flex justify-between">
-                <span className="text-[#4A4A4A]">
-                  {fmt(item.dailyPrice)} × {days} ngày
+          <aside className="ui-card checkout-summary rounded-2xl border border-white bg-white/95 p-4 shadow-[0_8px_26px_rgba(29,57,79,0.07)] sm:p-6 lg:sticky lg:top-24">
+            <h2 className="mb-4 font-display text-xl font-semibold text-[#101b34]">
+              {multi ? `Thông tin ${lines.length} món thuê` : "Thông tin đơn thuê"}
+            </h2>
+            {multi ? (
+              <div className="mb-4 max-h-[360px] space-y-2.5 overflow-y-auto pr-1">
+                {calc.map((c, i) => (
+                  <div key={i} className="flex gap-3 rounded-xl border border-[#eef2f6] p-2.5">
+                    <img
+                      src={imgUrl(c.item.images[0] ?? "")}
+                      alt={c.item.title}
+                      className="h-14 w-14 shrink-0 rounded-lg bg-[#edf2f6] object-cover"
+                    />
+                    <div className="min-w-0 flex-1 text-xs">
+                      <p className="truncate text-sm font-semibold text-[#101b34]">{c.item.title}</p>
+                      <p className="text-[#718098]">
+                        {c.item.ownerName} · {toDisplay(c.start)} – {toDisplay(c.end)}
+                        {c.label ? ` · ${c.label}` : ""}
+                      </p>
+                      <p className="text-[#718098]">
+                        {c.del ? "Giao tận nơi" : "Tự đến lấy"} · thuê {fmt(c.rentalFee)} · cọc {fmt(c.deposit)}
+                      </p>
+                    </div>
+                  </div>
+                ))}
+                <p className="text-[11px] leading-relaxed text-[#718098]">
+                  Mỗi món là một đơn riêng với chủ đồ của nó (hủy, hoàn cọc tính theo từng đơn). Bạn chỉ thanh toán một lần.
+                </p>
+              </div>
+            ) : (
+            <>
+            <div className="flex gap-3">
+              <img
+                src={imgUrl(item.images[0] ?? "")}
+                alt={item.title}
+                className="h-20 w-20 shrink-0 rounded-xl bg-[#edf2f6] object-cover"
+              />
+              <div className="min-w-0 flex-1">
+                <p className="text-xs text-[#718098]">{item.category}</p>
+                <h3 className="mt-1 truncate font-display text-lg font-semibold text-[#101b34]">
+                  {item.title}
+                </h3>
+                <p className="mt-1 text-xs text-[#718098]">
+                  📍 {item.city} · Chủ: {item.ownerName}
+                </p>
+              </div>
+            </div>
+
+            <div className="my-4 space-y-3 rounded-xl bg-[#f2f6fa] p-3.5 text-sm">
+              <div className="flex justify-between gap-3">
+                <span className="text-[#718098]">Thời gian thuê</span>
+                <span className="text-right font-medium text-[#14233e]">
+                  {toDisplay(start)} – {toDisplay(end)} · {days} ngày
                 </span>
-                <span className="font-mono">{fmt(rentalFee)}</span>
               </div>
-              <div className="flex justify-between">
-                <span className="text-[#4A4A4A]">Đặt cọc (sẽ hoàn trả)</span>
-                <span className="font-mono">{fmt(item.deposit)}</span>
+              {pickLabel && (
+                <div className="flex justify-between gap-3">
+                  <span className="text-[#718098]">Phân loại</span>
+                  <span className="text-right font-semibold text-[#14233e]">{pickLabel}</span>
+                </div>
+              )}
+              <div className="flex justify-between gap-3">
+                <span className="text-[#718098]">Nhận tại</span>
+                <span className="text-right font-medium text-[#14233e]">
+                  {item.city}
+                </span>
               </div>
-              <div className="flex justify-between">
-                <span className="text-[#4A4A4A]">Phí dịch vụ (5%)</span>
-                <span className="font-mono">{fmt(serviceFee)}</span>
+            </div>
+            </>
+            )}
+
+            <div className="border-t border-[#e8edf3] pt-4">
+              <h3 className="mb-3 font-semibold text-[#101b34]">
+                Chi tiết chi phí
+              </h3>
+              <div className="space-y-3 text-sm">
+                <div className="flex justify-between gap-3">
+                  <span className="text-[#718098]">
+                    {multi ? `Tiền thuê ${lines.length} món` : `${fmt(unit.price)} × ${days} ngày${qty > 1 ? ` × ${qty} cái` : ""}`}
+                  </span>
+                  <span className="font-mono text-[#14233e]">
+                    {fmt(rentalFee)}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-3">
+                  <span className="text-[#718098]">Đặt cọc (sẽ hoàn trả){!multi && qty > 1 ? ` × ${qty}` : ""}</span>
+                  <span className="font-mono text-[#14233e]">
+                    {fmt(depositTotal)}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-3">
+                  <span className="text-[#718098]">Phí dịch vụ ({feePct(feeRate)})</span>
+                  <span className="font-mono text-[#14233e]">
+                    {fmt(serviceFee)}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-3">
+                  <span className="text-[#718098]">
+                    {isDelivery
+                      ? `Phí giao nhận (${DELIVERY_LEGS} chiều${multi ? `, ${deliverable} món` : ""})`
+                      : "Giao nhận: tự đến lấy"}
+                  </span>
+                  <span className="font-mono text-[#14233e]">
+                    {isDelivery && freeReason
+                      ? `Miễn phí (${freeReason})`
+                      : fmt(deliveryFee)}
+                  </span>
+                </div>
               </div>
-              <div className="border-t border-[#EBEBEB] pt-3 flex justify-between font-bold">
-                <span>Tổng thanh toán</span>
-                <span className="font-mono text-[#FF5428] text-lg">
+              <div className="mt-4 flex items-center justify-between gap-3 rounded-xl bg-[#fff1ec] px-4 py-3">
+                <span className="font-semibold text-[#101b34]">
+                  Tổng thanh toán
+                </span>
+                <span className="font-mono text-xl font-bold text-[#f04425]">
                   {fmt(total)}
                 </span>
               </div>
-              <p className="text-xs text-[#737373] bg-[#F5F5F5] rounded-lg p-2">
-                Trong đó {fmt(item.deposit)} là tiền cọc sẽ được hoàn lại sau
-                khi trả đồ nguyên vẹn.
+              <p className="mt-2 rounded-lg bg-[#edf6ff] p-3 text-xs leading-relaxed text-[#3472c5]">
+                Trong đó {fmt(depositTotal)} là tiền cọc được hoàn lại sau khi
+                trả đồ nguyên vẹn.
               </p>
             </div>
-            <button
+
+            <div className="mt-4 rounded-xl border border-[#c6f0df] bg-[#edfbf5] p-3.5">
+              <p className="text-sm font-semibold text-[#087c53]">
+                ✓ Cam kết an toàn từ Mượn.Chợ
+              </p>
+              <ul className="mt-2 space-y-1.5 pl-6 text-xs text-[#587b70]">
+                <li>Giữ tiền an toàn qua hệ thống Escrow</li>
+                <li>Hỗ trợ khi có vấn đề phát sinh</li>
+                <li>Bảo vệ quyền lợi người thuê và chủ đồ</li>
+              </ul>
+            </div>
+
+            <label className="mt-4 flex cursor-pointer items-start gap-3">
+              <input
+                type="checkbox"
+                checked={agree}
+                onChange={(e) => setAgree(e.target.checked)}
+                className="mt-0.5 h-4 w-4 shrink-0 accent-[#ff5428]"
+              />
+              <span className="text-xs leading-relaxed text-[#60718b]">
+                Tôi đã đọc và đồng ý với{" "}
+                <button
+                  type="button"
+                  onClick={() => setTermsOpen(true)}
+                  className="font-medium text-[#f04c27] underline"
+                >
+                  Điều khoản thuê đồ
+                </button>{" "}
+                của Mượn.Chợ, bao gồm trách nhiệm bồi thường, phí phạt trễ hạn và
+                chính sách hoàn cọc.
+              </span>
+            </label>
+
+            <Button
               onClick={handleConfirm}
-              disabled={!agree || loading}
-              className="btn-primary w-full flex items-center justify-center gap-2 disabled:opacity-40"
+              disabled={
+                !agree ||
+                !recipientName.trim() ||
+                !phoneValid ||
+                !addressOk ||
+                loading
+              }
+              className="checkout-confirm mt-4 inline-flex min-h-12 w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-[#ff4c29] to-[#ff5428] px-4 text-sm font-semibold text-white shadow-[0_6px_16px_rgba(255,84,40,0.2)] transition hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-45"
             >
-              {loading && <Spinner />}{" "}
-              {agree ? "Xác nhận thanh toán" : "Vui lòng đồng ý điều khoản"}
-            </button>
-          </div>
+              {loading && <Spinner />}
+              {!recipientName.trim()
+                ? "Vui lòng nhập họ và tên"
+                : !recipientPhone.trim()
+                  ? "Vui lòng nhập số điện thoại"
+                  : !phoneValid
+                    ? "Số điện thoại chưa hợp lệ"
+                    : !addressOk
+                    ? !address.trim()
+                      ? "Vui lòng nhập địa chỉ nhận đồ"
+                      : "Vui lòng nhập quận/huyện nhận đồ"
+                    : agree
+                      ? "Thanh toán và xác nhận →"
+                      : "Vui lòng đồng ý điều khoản"}
+            </Button>
+            {submitError && (
+              <p role="alert" className="mt-3 rounded-xl bg-red-50 px-3 py-2.5 text-sm text-red-700">
+                {submitError}
+              </p>
+            )}
+            <p className="mt-3 text-center text-[11px] text-[#718098]">
+              🔒 Thông tin của bạn được bảo mật an toàn.
+            </p>
+          </aside>
         </div>
       </div>
       <TermsModal open={termsOpen} onClose={() => setTermsOpen(false)} />
@@ -3848,6 +4975,7 @@ function MyOrdersScreen({
   onReview,
   reviewedRentals,
   onUpdate,
+  onBrowse,
 }: {
   rentals: Rental[]
   user: User
@@ -3855,6 +4983,7 @@ function MyOrdersScreen({
   onReview: (r: Rental, rating: number, comment: string) => void
   reviewedRentals: Set<string>
   onUpdate: (id: string, s: RentalStatus) => void
+  onBrowse?: () => void
 }) {
   const [filter, setFilter] = useState("ALL")
   const [reportId, setReportId] = useState<string | null>(null)
@@ -3863,9 +4992,23 @@ function MyOrdersScreen({
   const [rating, setRating] = useState(5)
   const [comment, setComment] = useState("")
 
+  // Nhắc rút tiền khi ví Mượn.Chợ đang có tiền hoàn (cọc, hủy đơn)
+  const [walletInfo, setWalletInfo] = useState<WalletSummary | null>(null)
+  useEffect(() => {
+    api.wallet.get().then(setWalletInfo).catch(() => {})
+  }, [rentals.length])
+
   const myRentals = rentals.filter((r) => r.renterId === user.id)
-  const filtered =
-    filter === "ALL" ? myRentals : myRentals.filter((r) => r.status === filter)
+  const groups: [string, string, string[]][] = [
+    ["ALL", "Tất cả", []],
+    ["waiting", "Chờ nhận đồ", ["pending_payment", "escrow_held", "confirmed"]],
+    ["active", "Đang thuê", ["item_received", "in_use", "returned", "disputed"]],
+    ["done", "Hoàn thành", ["deposit_refunded"]],
+    ["cancelled", "Đã hủy", ["cancelled"]],
+  ]
+  const inGroup = (r: Rental, g: string) =>
+    g === "ALL" || (groups.find(([k]) => k === g)?.[2] ?? []).includes(r.status as string)
+  const filtered = myRentals.filter((r) => inGroup(r, filter))
 
   const statusOrder: Record<string, number> = {
     escrow_held: 0,
@@ -3879,50 +5022,35 @@ function MyOrdersScreen({
   }
 
   return (
-    <div className="min-h-screen bg-[#F5F5F5]">
+    <div className="min-h-screen bg-[#FFF8F4]">
       <div className="max-w-3xl mx-auto px-6 py-10">
-        <h1 className="font-display text-3xl text-[#1A1A1A] mb-6">
-          Đơn thuê của tôi
-        </h1>
-        <div className="flex flex-wrap gap-1.5 mb-6">
-          {[
-            ["ALL", "Tất cả"],
-            ["escrow_held", "Đang giữ tiền"],
-            ["in_use", "Đang sử dụng"],
-            ["deposit_refunded", "Hoàn thành"],
-            ["cancelled", "Đã hủy"],
-          ].map(([v, l]) => (
+        <PageHead icon="clipboard" title="Đơn thuê của tôi" sub="Theo dõi các đơn bạn đã đặt, từ lúc giữ cọc đến khi hoàn cọc" />
+        {walletInfo && walletInfo.balance > 0 && (
+          <div role="status" className="mb-4 rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">
+            <b>Ví Mượn.Chợ của bạn có {fmt(walletInfo.balance)}</b> (tiền cọc / hủy đơn đã hoàn). Vào <b>Tài khoản → Ví</b> để rút về ngân hàng
+            {!walletInfo.bank?.hasBank && " (thêm tài khoản nhận tiền trước, cần mã OTP gửi về email)"}.
+          </div>
+        )}
+        <div className="mc-tabs mb-5">
+          {groups.map(([v, l]) => (
             <button
               key={v}
               onClick={() => setFilter(v)}
-              className={`px-3 py-1.5 rounded-full text-sm border transition-all ${
-                filter === v
-                  ? "bg-[#1A1A1A] text-white border-[#2A1F1A]"
-                  : "border-[#E2E2E2] text-[#4A4A4A] hover:border-[#6B5347]"
-              }`}
+              className={`mc-tab ${filter === v ? "is-active" : ""}`}
             >
-              {l}{" "}
-              <span className="font-mono text-[10px] opacity-70">
-                (
-                {
-                  (v === "ALL"
-                    ? myRentals
-                    : myRentals.filter((r) => r.status === v)
-                  ).length
-                }
-                )
-              </span>
+              {l}
+              <span className="n">{myRentals.filter((r) => inGroup(r, v)).length}</span>
             </button>
           ))}
         </div>
 
         {filtered.length === 0 ? (
-          <div className="bg-white rounded-2xl border border-[#EBEBEB] py-16 text-center">
-            <p className="text-4xl mb-3">📭</p>
-            <p className="font-display text-xl text-[#1A1A1A]">
-              Chưa có đơn thuê
-            </p>
-          </div>
+          <EmptyBox
+            icon="clipboard"
+            title={myRentals.length === 0 ? "Bạn chưa có đơn thuê nào" : "Không có đơn nào ở mục này"}
+            text={myRentals.length === 0 ? "Tìm món đồ cho sự kiện sắp tới. Tiền của bạn được giữ an toàn đến khi trả đồ." : "Thử chọn mục khác để xem các đơn còn lại."}
+            action={myRentals.length === 0 && onBrowse ? { label: "Khám phá đồ để thuê", onClick: onBrowse } : undefined}
+          />
         ) : (
           <div className="space-y-5">
             {filtered.map((rental) => {
@@ -3935,10 +5063,10 @@ function MyOrdersScreen({
               return (
                 <div
                   key={rental.id}
-                  className="bg-white rounded-2xl border border-[#EBEBEB] overflow-hidden"
+                  className="mc-panel overflow-hidden"
                 >
                   {/* Header */}
-                  <div className="px-5 py-3 bg-[#F5F5F5] border-b border-[#EBEBEB] flex items-center justify-between">
+                  <div className="px-5 py-3 bg-[#FFFAF7] border-b border-[#F1E4DC] flex items-center justify-between">
                     <div className="flex items-center gap-3 text-xs text-[#737373] font-mono">
                       <span className="font-semibold text-[#1A1A1A]">
                         {rental.id}
@@ -3958,11 +5086,12 @@ function MyOrdersScreen({
                     <img
                       src={rental.itemImg}
                       alt={rental.itemTitle}
-                      className="w-20 h-20 object-cover rounded-xl bg-[#F0F0F0] shrink-0"
+                      className="w-24 h-24 object-cover rounded-2xl bg-[#F6EEE9] shrink-0"
                     />
                     <div className="flex-1 min-w-0">
-                      <h3 className="font-display text-[#1A1A1A] text-base leading-snug truncate">
+                      <h3 className="text-[#1D1B26] text-base font-bold leading-snug truncate">
                         {rental.itemTitle}
+                        <PickBadge name={rental.variantName} qty={rental.quantity} />
                       </h3>
                       <p className="text-xs text-[#737373] mt-1">
                         📅 {toDisplay(rental.startDate)} →{" "}
@@ -3983,16 +5112,20 @@ function MyOrdersScreen({
                       </p>
                     </div>
                     <div className="text-right shrink-0">
-                      <p className="font-mono text-[#FF5428] font-semibold">
+                      <p className="text-lg font-extrabold text-[#FF5428]">
                         {fmt(rental.rentalFee)}
                       </p>
-                      <p className="text-xs text-[#737373]">
-                        +cọc {fmt(rental.deposit)}
-                      </p>
+                      {rental.deposit > 0 && (
+                        <p className="text-xs text-[#8A8693]">
+                          + cọc {fmt(rental.deposit)}
+                        </p>
+                      )}
                     </div>
                   </div>
 
+                  <CancelInfo rental={rental} viewer="renter" />
                   <OrderExtras rental={rental} role="renter" />
+                  <RentalEvidence rentalId={rental.id} status={rental.status} />
 
                   {/* Timeline */}
                   {rental.status !== "cancelled" &&
@@ -4065,7 +5198,7 @@ function MyOrdersScreen({
                     )}
 
                   {/* Actions */}
-                  <div className="px-5 py-3 border-t border-[#EBEBEB] flex gap-2 flex-wrap justify-end">
+                  <div className="mc-order-actions px-5 py-3 border-t border-[#F1E4DC] flex gap-2 flex-wrap justify-end">
                     {canReview && (
                       <button
                         onClick={() => {
@@ -4103,10 +5236,7 @@ function MyOrdersScreen({
                     )}
                     {["escrow_held", "confirmed"].includes(rental.status) && (
                       <button
-                        onClick={() =>
-                          confirm("Hủy đơn này?") &&
-                          onUpdate(rental.id, "cancelled")
-                        }
+                        onClick={() => onUpdate(rental.id, "cancelled")}
                         className="text-xs border border-gray-300 text-gray-600 px-3 py-1.5 rounded-lg"
                       >
                         Hủy đơn
@@ -4221,6 +5351,570 @@ function MyOrdersScreen({
 // ═══════════════════════════════════════════════════════════════════════════════
 // RENTER ACCOUNT (A6 — profile + favorites)
 // ═══════════════════════════════════════════════════════════════════════════════
+// ─── Thành phần dùng chung cho các trang cá nhân ─────────────────────────────
+function memberSince(iso?: string) {
+  if (!iso) return ""
+  const [y, m] = iso.split("-")
+  return y && m ? `${m}/${y}` : ""
+}
+
+function StatCard({ icon, tone, value, label }: { icon: IconName; tone: string; value: React.ReactNode; label: string }) {
+  return (
+    <div className="mc-stat">
+      <span className={`mc-stat-icon ${tone}`}>
+        <Icon name={icon} size={21} />
+      </span>
+      <div className="min-w-0">
+        <strong className="truncate">{value}</strong>
+        <span>{label}</span>
+      </div>
+    </div>
+  )
+}
+
+function InfoRow({
+  icon,
+  label,
+  value,
+  onAdd,
+  addText = "Chưa cập nhật",
+  tone,
+}: {
+  icon: IconName
+  label: string
+  value?: string | null
+  onAdd?: () => void
+  addText?: string
+  tone?: "ok"
+}) {
+  return (
+    <div className="mc-info-row">
+      <Icon name={icon} size={18} />
+      <span className="k">{label}</span>
+      {value ? (
+        tone === "ok" ? (
+          <span><span className="mc-badge mc-badge-green">✓ {value}</span></span>
+        ) : (
+          <span className="v break-words">{value}</span>
+        )
+      ) : onAdd ? (
+        <button type="button" onClick={onAdd} className="empty text-left hover:underline">
+          + {addText}
+        </button>
+      ) : (
+        <span className="text-[#8A8693]">{addText}</span>
+      )}
+    </div>
+  )
+}
+
+function EmptyBox({
+  icon,
+  title,
+  text,
+  action,
+}: {
+  icon: IconName
+  title: string
+  text?: string
+  action?: { label: string; onClick: () => void }
+}) {
+  return (
+    <div className="mc-panel mc-empty">
+      <div className="art">
+        <Icon name={icon} size={36} stroke={1.7} />
+      </div>
+      <h3>{title}</h3>
+      {text && <p>{text}</p>}
+      {action && (
+        <button type="button" className="mc-cta" onClick={action.onClick}>
+          {action.label} <Icon name="arrow" size={17} stroke={2.3} />
+        </button>
+      )}
+    </div>
+  )
+}
+
+function ProfileHero({ user, subtitle, role }: { user: User; subtitle?: string; role?: string }) {
+  return (
+    <div className="mc-page-head flex items-center gap-5 !p-6">
+      <Avatar user={user} size={76} />
+      <div className="min-w-0">
+        <h1 className="!text-2xl truncate">
+          {user.name}
+          {user.kycStatus === "verified" && (
+            <span className="text-[#2F80ED]" title="Đã xác minh danh tính">
+              <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true">
+                <circle cx="12" cy="12" r="10" fill="currentColor" />
+                <path d="m8 12.5 2.7 2.7L16.5 9.5" fill="none" stroke="#fff" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+            </span>
+          )}
+        </h1>
+        <p className="truncate">{user.email}</p>
+        <div className="mt-2 flex flex-wrap gap-2">
+          {role && <span className="mc-role-pill">{role}</span>}
+          {subtitle && (
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-white px-3 py-1 text-xs font-medium text-[#55525F] border border-[#F1E4DC]">
+              <Icon name="calendar" size={13} /> {subtitle}
+            </span>
+          )}
+        </div>
+      </div>
+      <svg className="mc-page-head-art hidden md:block" width="190" height="110" viewBox="0 0 190 110" aria-hidden="true">
+        <path d="M0 110 L55 40 L85 75 L120 20 L190 110Z" fill="#FFD8C4" opacity=".7" />
+        <path d="M30 110 L80 55 L110 85 L140 50 L190 110Z" fill="#FFB896" opacity=".55" />
+        <path d="M120 110 L150 62 L180 110Z" fill="#FF8A5C" opacity=".9" />
+        <path d="M150 62 L150 110" stroke="#fff" strokeWidth="2" opacity=".7" />
+        <circle cx="40" cy="28" r="12" fill="#FFC9A8" opacity=".8" />
+      </svg>
+    </div>
+  )
+}
+
+function PageHead({ icon, title, sub, action }: { icon: IconName; title: string; sub?: string; action?: React.ReactNode }) {
+  return (
+    <div className="mc-page-head flex flex-wrap items-center justify-between gap-4">
+      <div className="min-w-0">
+        <h1>
+          <span className="mc-head-icon"><Icon name={icon} size={22} stroke={2} /></span>
+          {title}
+        </h1>
+        {sub && <p>{sub}</p>}
+      </div>
+      {action}
+    </div>
+  )
+}
+
+function AreaShell({
+  user,
+  area,
+  screen,
+  setScreen,
+  onLogout,
+  onSwitchArea,
+  onBecomeOwner,
+  badges = {},
+  children,
+}: {
+  user: User
+  area: "renter" | "owner"
+  screen: Screen
+  setScreen: (s: Screen) => void
+  onLogout: () => void
+  onSwitchArea: () => void
+  onBecomeOwner: () => void
+  badges?: Partial<Record<Screen, number>>
+  children: React.ReactNode
+}) {
+  const items: [Screen, IconName, string][] =
+    area === "owner"
+      ? [
+          ["owner_products", "box", "Sản phẩm của tôi"],
+          ["owner_orders", "clipboard", "Đơn thuê đến"],
+          ["owner_payouts", "wallet", "Ví & giải ngân"],
+          ["inbox", "message", "Tin nhắn"],
+          ["owner_account", "store", "Tài khoản gian hàng"],
+          ["kyc", "id", "Xác thực KYC"],
+        ]
+      : [
+          ["account", "user", "Hồ sơ cá nhân"],
+          ["my_orders", "clipboard", "Đơn thuê của tôi"],
+          ["cart", "cart", "Giỏ hàng"],
+          ["inbox", "message", "Tin nhắn"],
+          ["exchange", "swap", "Trao đổi đồ"],
+        ]
+  return (
+    <div className="mc-shell">
+      <aside className="mc-side">
+        <div className="mc-side-user">
+          <Avatar user={user} size={64} />
+          <strong>{user.name}</strong>
+          <span>{user.email}</span>
+          {area === "owner" && <span className="mc-role-pill mt-2">Chủ đồ</span>}
+        </div>
+        <nav className="mc-side-nav" aria-label="Menu tài khoản">
+          {items.map(([s, icon, label]) => (
+            <button key={s} onClick={() => setScreen(s)} className={screen === s ? "is-active" : ""}>
+              <Icon name={icon} size={18} />
+              {label}
+              {!!badges[s] && <span className="count">{badges[s]}</span>}
+            </button>
+          ))}
+          <hr />
+          {area === "owner" || user.isOwner ? (
+            <button onClick={onSwitchArea}>
+              <Icon name="swap" size={18} />
+              {area === "owner" ? "Chế độ thuê đồ" : "Khu chủ đồ"}
+            </button>
+          ) : (
+            <button onClick={onBecomeOwner}>
+              <Icon name="store" size={18} />
+              Trở thành chủ đồ
+            </button>
+          )}
+          <button onClick={onLogout} className="danger">
+            <Icon name="logout" size={18} />
+            Đăng xuất
+          </button>
+        </nav>
+      </aside>
+      <main className="mc-shell-main">{children}</main>
+    </div>
+  )
+}
+
+// ── Đổi mật khẩu (dùng cho cả người thuê và chủ đồ) ──
+// ─── Người thuê: ví Mượn.Chợ (tiền hoàn cọc / hủy đơn) + rút về ngân hàng ───
+function WalletPanel({ user }: { user: User }) {
+  const [wallet, setWallet] = useState<WalletSummary | null>(null)
+  const info: RefundBankInfo | null = wallet?.bank ?? null
+  const setInfo = (b: RefundBankInfo) => setWallet((w) => (w ? { ...w, bank: b } : w))
+  const [amount, setAmount] = useState("")
+  const [confirmWithdraw, setConfirmWithdraw] = useState(false)
+  const [error, setError] = useState("")
+  const [editing, setEditing] = useState(false)
+  const [bankBin, setBankBin] = useState("")
+  const [accountNo, setAccountNo] = useState("")
+  const [accountName, setAccountName] = useState(toBankName(user.name || ""))
+  const [otp, setOtp] = useState("")
+  const [otpSent, setOtpSent] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [msg, setMsg] = useState("")
+
+  const load = () => {
+    setError("")
+    api.wallet.get().then(setWallet).catch((e) => setError(e.message))
+  }
+  useEffect(load, [])
+
+  const balance = wallet?.balance ?? 0
+  const want = amount ? Number(amount) : balance
+  const minW = wallet?.minWithdraw ?? 10000
+  const withdrawErr = !wallet
+    ? ""
+    : balance <= 0
+      ? "Ví chưa có tiền"
+      : !info?.hasBank
+        ? "Thêm tài khoản nhận tiền bên dưới trước khi rút"
+        : !(want > 0) || want > balance
+          ? `Nhập số từ 1 đến ${fmt(balance)}`
+          : want < minW && want !== balance
+            ? `Rút tối thiểu ${fmt(minW)} (hoặc rút hết)`
+            : ""
+  async function doWithdraw() {
+    setError("")
+    setBusy(true)
+    try {
+      const w = await api.wallet.withdraw(amount ? Number(amount) : undefined)
+      setWallet(w)
+      setAmount("")
+      setMsg(w.autoSimulate ? `Đã rút ${fmt(want)} (mô phỏng)` : `Đã gửi yêu cầu rút ${fmt(want)}, admin sẽ chuyển vào tài khoản của bạn`)
+    } catch (e: any) {
+      setError(e.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const bank = BANKS.find((b) => b.bin === bankBin)
+  const noOk = /^\d{6,19}$/.test(accountNo.replace(/[\s.-]/g, ""))
+  const nameOk = accountName.trim().length >= 4 && accountName.trim().includes(" ")
+  const nameDiffers = nameOk && toBankName(user.name || "").trim() !== accountName.trim()
+
+  async function sendOtp() {
+    setError("")
+    setBusy(true)
+    try {
+      await api.refundAccount.sendOtp()
+      setOtpSent(true)
+      setMsg(`Đã gửi mã OTP tới ${user.email}`)
+    } catch (e: any) {
+      setError(e.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+  async function save(e: React.FormEvent) {
+    e.preventDefault()
+    if (!bank || !noOk || !nameOk || otp.length !== 6) return
+    setError("")
+    setBusy(true)
+    try {
+      const saved = await api.refundAccount.save({
+        bankBin: bank.bin,
+        bankName: bank.short,
+        accountNo: accountNo.replace(/[\s.-]/g, ""),
+        accountName: accountName.trim(),
+        otp,
+      })
+      setInfo(saved)
+      setEditing(false)
+      setOtp("")
+      setOtpSent(false)
+      setMsg("Đã lưu tài khoản nhận tiền")
+    } catch (e: any) {
+      setError(e.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const txns = wallet?.txns ?? null
+  return (
+    <div className="mc-panel p-6">
+      <ConfirmDialog
+        open={confirmWithdraw}
+        title={`Rút ${fmt(want)} về ngân hàng?`}
+        message={
+          info?.hasBank ? (
+            <p>
+              Chuyển về <b>{info.bankName}</b> · {info.accountNoMasked} · {info.accountName}.{" "}
+              {wallet?.autoSimulate ? "Đang ở chế độ demo: yêu cầu được duyệt mô phỏng ngay." : "Admin sẽ chuyển khoản và gửi mã giao dịch cho bạn."}
+            </p>
+          ) : null
+        }
+        confirmText="Rút tiền"
+        onConfirm={() => {
+          setConfirmWithdraw(false)
+          doWithdraw()
+        }}
+        onClose={() => setConfirmWithdraw(false)}
+      />
+      <h3 className="text-lg font-bold text-[#1D1B26]">Ví Mượn.Chợ</h3>
+      <p className="mb-4 mt-1 text-sm text-[#8A8693]">
+        Tiền cọc và tiền hủy đơn được hoàn vào ví. Bạn tự rút về tài khoản ngân hàng bất cứ lúc nào.
+      </p>
+      {wallet && (
+        <div className="mb-5 grid gap-4 rounded-2xl bg-[linear-gradient(120deg,#FF5428,#FF8A4C)] p-5 text-white sm:grid-cols-[1fr_auto] sm:items-end">
+          <div>
+            <p className="text-sm text-white/80">Số dư có thể rút</p>
+            <p className="font-display text-3xl font-bold" data-testid="wallet-balance">
+              {fmt(balance)}
+            </p>
+            {wallet.pendingWithdraw > 0 && <p className="mt-1 text-xs text-white/85">Đang chờ chuyển về ngân hàng: {fmt(wallet.pendingWithdraw)}</p>}
+          </div>
+          <div className="grid gap-2">
+            <div className="flex gap-2">
+              <input
+                className="h-10 w-44 rounded-xl border-0 bg-white px-3 text-sm text-[#1D1B26] placeholder:text-[#8A8693] outline-none"
+                inputMode="numeric"
+                placeholder={`Rút hết ${fmt(balance)}`}
+                value={amount}
+                onChange={(e) => setAmount(e.target.value.replace(/\D/g, ""))}
+                aria-label="Số tiền rút"
+              />
+              <button
+                type="button"
+                className="h-10 rounded-xl bg-white px-4 text-sm font-bold text-[#C2410C] disabled:opacity-60"
+                disabled={busy || !!withdrawErr}
+                onClick={() => setConfirmWithdraw(true)}
+              >
+                Rút về ngân hàng
+              </button>
+            </div>
+            {withdrawErr && balance > 0 && <p className="text-xs text-white/90">{withdrawErr}</p>}
+          </div>
+        </div>
+      )}
+      {error && (
+        <p role="alert" className="mb-3 rounded-xl bg-red-50 px-3 py-2 text-sm text-red-700">
+          {error}
+        </p>
+      )}
+      {msg && !error && <p className="mb-3 rounded-xl bg-emerald-50 px-3 py-2 text-sm text-emerald-700">{msg}</p>}
+
+      <h4 className="mb-2 font-semibold text-[#1D1B26]">Tài khoản nhận tiền khi rút</h4>
+      {info && !editing && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#F1E4DC] bg-[#FFFCFA] p-4">
+          {info.hasBank ? (
+            <div className="text-sm">
+              <p className="font-semibold text-[#1D1B26]">
+                {info.bankName} · {info.accountNoMasked}
+              </p>
+              <p className="text-[#55525F]">{info.accountName}</p>
+              {info.source === "owner" && (
+                <p className="mt-1 text-xs text-[#8A8693]">Đang dùng tài khoản nhận tiền của gian hàng. Bạn có thể đặt tài khoản riêng.</p>
+              )}
+            </div>
+          ) : (
+            <p className="text-sm text-amber-700">
+              Chưa có tài khoản nhận tiền: thêm để rút tiền từ ví
+            </p>
+          )}
+          <button type="button" className="mc-btn-soft" onClick={() => { setEditing(true); setMsg("") }}>
+            {info.hasBank && info.source === "refund" ? "Đổi tài khoản" : "Thêm tài khoản"}
+          </button>
+        </div>
+      )}
+
+      {editing && (
+        <form onSubmit={save} className="grid gap-3 rounded-2xl border border-[#F1E4DC] bg-[#FFFCFA] p-4 sm:grid-cols-2">
+          <label className="sm:col-span-2">
+            <span className="label mb-1.5 block">NGÂN HÀNG</span>
+            <select className="input w-full" value={bankBin} onChange={(e) => setBankBin(e.target.value)} aria-label="Ngân hàng">
+              <option value="">-- Chọn ngân hàng --</option>
+              {BANKS.map((b) => (
+                <option key={b.bin} value={b.bin}>
+                  {b.short} · {b.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            <span className="label mb-1.5 block">SỐ TÀI KHOẢN</span>
+            <input className="input w-full" inputMode="numeric" value={accountNo} onChange={(e) => setAccountNo(e.target.value.replace(/[^\d\s.-]/g, ""))} placeholder="0123456789" aria-label="Số tài khoản" />
+          </label>
+          <label>
+            <span className="label mb-1.5 block">TÊN CHỦ TÀI KHOẢN</span>
+            <input className="input w-full" value={accountName} onChange={(e) => setAccountName(toBankName(e.target.value))} placeholder="NGUYEN THU HIEN" aria-label="Tên chủ tài khoản" />
+          </label>
+          {nameDiffers && (
+            <p className="sm:col-span-2 text-xs text-amber-700">
+              Tên khác tên tài khoản của bạn ({toBankName(user.name || "")}). Admin sẽ đối chiếu trước khi chuyển.
+            </p>
+          )}
+          <div className="sm:col-span-2 flex flex-wrap items-end gap-2">
+            <label className="w-40">
+              <span className="label mb-1.5 block">MÃ OTP</span>
+              <input className="input w-full tracking-[0.3em]" inputMode="numeric" maxLength={6} value={otp} onChange={(e) => setOtp(e.target.value.replace(/\D/g, ""))} placeholder="______" aria-label="Mã OTP" />
+            </label>
+            <button type="button" className="mc-btn-soft" disabled={busy} onClick={sendOtp}>
+              {otpSent ? "Gửi lại mã" : "Gửi mã OTP"}
+            </button>
+          </div>
+          <div className="sm:col-span-2 flex gap-2">
+            <button type="submit" className="btn-primary" disabled={busy || !bank || !noOk || !nameOk || otp.length !== 6}>
+              {busy ? "Đang lưu…" : "Lưu tài khoản"}
+            </button>
+            <button type="button" className="mc-btn-soft" onClick={() => setEditing(false)}>
+              Hủy
+            </button>
+          </div>
+        </form>
+      )}
+
+      <h4 className="mb-2 mt-6 font-semibold text-[#1D1B26]">Lịch sử ví</h4>
+      {txns === null ? (
+        <p className="text-sm text-[#8A8693]">Đang tải…</p>
+      ) : txns.length === 0 ? (
+        <p className="text-sm text-[#8A8693]">Chưa có giao dịch nào. Khi đơn hoàn cọc hoặc hủy có hoàn tiền, tiền sẽ vào đây.</p>
+      ) : (
+        <ul className="divide-y divide-[#F1E4DC] rounded-2xl border border-[#F1E4DC]">
+          {txns.map((t) => {
+            const credit = t.type === "credit"
+            const chip =
+              credit ? ["Đã vào ví", "bg-emerald-50 text-emerald-700"]
+              : t.status === "pending" ? ["Chờ chuyển", "bg-amber-50 text-amber-700"]
+              : t.status === "rejected" ? ["Bị từ chối, đã trả lại ví", "bg-red-50 text-red-700"]
+              : [t.simulated ? "Đã rút (mô phỏng)" : "Đã chuyển", "bg-sky-50 text-sky-700"]
+            return (
+              <li key={t.id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 text-sm">
+                <div className="min-w-0">
+                  <p className={`font-semibold ${credit ? "text-emerald-700" : t.status === "rejected" ? "text-[#8A8693] line-through" : "text-[#1D1B26]"}`}>
+                    {credit ? "+" : "−"}
+                    {fmt(t.amount)} · {credit ? "Hoàn tiền" : "Rút về ngân hàng"}
+                  </p>
+                  <p className="text-xs text-[#8A8693]">
+                    {t.note}
+                    {t.createdAt ? ` · ${new Date(t.createdAt).toLocaleString("vi-VN", { hour: "2-digit", minute: "2-digit", day: "2-digit", month: "2-digit", year: "numeric" })}` : ""}
+                    {!credit && t.transferNote && !t.simulated ? ` · ${t.status === "rejected" ? "Lý do" : "Mã giao dịch"}: ${t.transferNote}` : ""}
+                  </p>
+                </div>
+                <span className={`rounded-full px-2.5 py-1 text-xs font-semibold ${chip[1]}`}>{chip[0]}</span>
+              </li>
+            )
+          })}
+        </ul>
+      )}
+    </div>
+  )
+}
+
+function ChangePasswordPanel({ user }: { user: User }) {
+  const [current, setCurrent] = useState("")
+  const [next, setNext] = useState("")
+  const [next2, setNext2] = useState("")
+  const [show, setShow] = useState(false)
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState("")
+  const [done, setDone] = useState(false)
+
+  const strength =
+    next.length === 0
+      ? null
+      : next.length < 6
+        ? { label: "Quá ngắn", color: "bg-red-500", w: "25%" }
+        : /[A-Za-z]/.test(next) && /\d/.test(next) && next.length >= 8
+          ? { label: "Mạnh", color: "bg-emerald-500", w: "100%" }
+          : { label: "Trung bình", color: "bg-amber-400", w: "60%" }
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault()
+    setError("")
+    setDone(false)
+    if (!current) return setError("Vui lòng nhập mật khẩu hiện tại.")
+    if (next.length < 6) return setError("Mật khẩu mới tối thiểu 6 ký tự.")
+    if (next === current) return setError("Mật khẩu mới phải khác mật khẩu hiện tại.")
+    if (next !== next2) return setError("Mật khẩu xác nhận không khớp.")
+    setLoading(true)
+    try {
+      await api.users.changePassword(user.email, current, next)
+      setCurrent("")
+      setNext("")
+      setNext2("")
+      setDone(true)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Không đổi được mật khẩu")
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const type = show ? "text" : "password"
+  return (
+    <div className="mc-panel p-6">
+      <h3 className="text-lg font-bold text-[#1D1B26]">Đổi mật khẩu</h3>
+      <p className="mb-5 mt-1 text-sm text-[#8A8693]">
+        Sau khi đổi, các thiết bị khác sẽ bị đăng xuất và bạn nhận được email thông báo.
+      </p>
+      <form onSubmit={submit} className="grid max-w-md gap-4">
+        <Field label="Mật khẩu hiện tại" value={current} onChange={setCurrent} type={type} placeholder="••••••••" />
+        <div>
+          <Field label="Mật khẩu mới" value={next} onChange={setNext} type={type} placeholder="Tối thiểu 6 ký tự" />
+          {strength && (
+            <div className="mt-2 flex items-center gap-2">
+              <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-[#F1E4DC]">
+                <div className={`h-full ${strength.color}`} style={{ width: strength.w }} />
+              </div>
+              <span className="text-xs text-[#8A8693]">{strength.label}</span>
+            </div>
+          )}
+        </div>
+        <Field label="Nhập lại mật khẩu mới" value={next2} onChange={setNext2} type={type} placeholder="••••••••" />
+        <label className="flex items-center gap-2 text-sm text-[#55525F]">
+          <input type="checkbox" checked={show} onChange={(e) => setShow(e.target.checked)} /> Hiện mật khẩu
+        </label>
+        {error && <p className="text-sm text-red-600">{error}</p>}
+        {done && (
+          <p className="rounded-xl bg-emerald-50 px-3 py-2.5 text-sm text-emerald-700">
+            ✓ Đã đổi mật khẩu. Các thiết bị khác đã được đăng xuất.
+          </p>
+        )}
+        <div className="flex flex-wrap items-center gap-3">
+          <button type="submit" disabled={loading} className="btn-primary flex items-center gap-2 px-6 disabled:opacity-50">
+            {loading && <Spinner />} Đổi mật khẩu
+          </button>
+          <span className="text-xs text-[#8A8693]">
+            Đăng nhập bằng Google/Facebook và chưa có mật khẩu? Đăng xuất rồi dùng “Quên mật khẩu” để tạo.
+          </span>
+        </div>
+      </form>
+    </div>
+  )
+}
+
 function AccountScreen({
   user,
   onUpdate,
@@ -4238,18 +5932,20 @@ function AccountScreen({
   onSelect: (i: Item) => void
   rentals: Rental[]
 }) {
-  const [tab, setTab] = useState<"profile" | "favorites">("profile")
+  const [tab, setTab] = useState<"profile" | "favorites" | "refund" | "security">("profile")
   const [edit, setEdit] = useState(false)
   const [form, setForm] = useState({
     name: user.name,
-    phone: user.phone,
-    city: user.city,
-    address: "123 Nguyễn Huệ, Q.1",
-    bio: "",
+    phone: user.phone ?? "",
+    city: user.city ?? "",
   })
   const [saving, setSaving] = useState(false)
   const favItems = items.filter((i) => favorites.includes(i.id))
   const myRentals = rentals.filter((r) => r.renterId === user.id)
+  const doneCount = myRentals.filter((r) => r.status === "deposit_refunded").length
+  const activeCount = myRentals.filter((r) =>
+    ["escrow_held", "confirmed", "item_received", "in_use", "returned"].includes(r.status),
+  ).length
 
   function save(e: React.FormEvent) {
     e.preventDefault()
@@ -4267,85 +5963,61 @@ function AccountScreen({
     }, 700)
   }
 
+  const joined = memberSince(user.joinedAt)
   return (
-    <div className="min-h-screen bg-[#F5F5F5]">
+    <div className="min-h-screen">
       <div className="max-w-3xl mx-auto px-6 py-10">
-        <div className="flex items-center gap-4 mb-7 p-5 bg-white rounded-2xl border border-[#EBEBEB]">
-          <div className="w-16 h-16 rounded-full bg-[#FF5428]/15 flex items-center justify-center text-2xl font-bold text-[#FF5428]">
-            {user.avatar}
-          </div>
-          <div>
-            <h2 className="font-display text-2xl text-[#1A1A1A]">
-              {user.name}
-            </h2>
-            <p className="text-sm text-[#737373]">
-              {user.email} · {user.city}
-            </p>
-            <div className="flex gap-3 mt-2 text-xs text-[#737373]">
-              <span className="font-mono">{myRentals.length} đơn thuê</span>
-              <span>·</span>
-              <span className="font-mono">
-                {
-                  myRentals.filter((r) => r.status === "deposit_refunded")
-                    .length
-                }{" "}
-                hoàn thành
-              </span>
-              <span>·</span>
-              <span className="font-mono">{favorites.length} yêu thích</span>
-            </div>
-          </div>
+        <ProfileHero user={user} subtitle={joined ? `Thành viên từ ${joined}` : undefined} />
+
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-6">
+          <StatCard icon="clipboard" tone="ic-blue" value={myRentals.length} label="Đơn thuê" />
+          <StatCard icon="clock" tone="ic-amber" value={activeCount} label="Đang diễn ra" />
+          <StatCard icon="check" tone="ic-green" value={doneCount} label="Hoàn thành" />
+          <StatCard icon="heart" tone="ic-red" value={favorites.length} label="Sản phẩm đã lưu" />
         </div>
 
-        <div className="flex gap-2 mb-6">
+        <div className="mc-tabs mb-5">
           {[
-            ["profile", "Thông tin"] as const,
-            ["favorites", "Yêu thích"] as const,
+            ["profile", "Thông tin cá nhân"] as const,
+            ["favorites", `Yêu thích`] as const,
+            ["refund", "Ví"] as const,
+            ["security", "Bảo mật"] as const,
           ].map(([t, l]) => (
-            <button
-              key={t}
-              onClick={() => setTab(t)}
-              className={`px-5 py-2 rounded-full text-sm border transition-all ${
-                tab === t
-                  ? "bg-[#1A1A1A] text-white border-[#2A1F1A]"
-                  : "border-[#E2E2E2] text-[#4A4A4A]"
-              }`}
-            >
+            <button key={t} onClick={() => setTab(t)} className={`mc-tab ${tab === t ? "is-active" : ""}`}>
               {l}
+              {t === "favorites" && <span className="n">{favorites.length}</span>}
             </button>
           ))}
         </div>
 
+        {tab === "refund" && <WalletPanel user={user} />}
+        {tab === "security" && <ChangePasswordPanel user={user} />}
+
         {tab === "profile" && (
-          <div className="bg-white rounded-2xl border border-[#EBEBEB] p-6">
-            <div className="flex justify-between items-center mb-5">
-              <h3 className="font-display text-xl text-[#1A1A1A]">
-                Thông tin tài khoản
-              </h3>
+          <div className="mc-panel p-6">
+            <div className="flex justify-between items-center mb-3">
+              <h3 className="text-lg font-bold text-[#1D1B26]">Thông tin chi tiết</h3>
               {!edit && (
-                <button
-                  onClick={() => setEdit(true)}
-                  className="btn-outline text-sm"
-                >
+                <button onClick={() => setEdit(true)} className="mc-btn-soft inline-flex items-center gap-1.5">
                   ✎ Chỉnh sửa
                 </button>
               )}
             </div>
             {edit ? (
-              <form onSubmit={save} className="grid sm:grid-cols-2 gap-4">
+              <form onSubmit={save} className="grid sm:grid-cols-2 gap-4 pt-2">
                 <Field
-                  label="HỌ TÊN"
+                  label="Họ tên"
                   value={form.name}
                   onChange={(v) => setForm((f) => ({ ...f, name: v }))}
                 />
                 <Field
-                  label="SỐ ĐIỆN THOẠI"
+                  label="Số điện thoại"
                   value={form.phone}
                   onChange={(v) => setForm((f) => ({ ...f, phone: v }))}
                   type="tel"
                 />
                 <div>
-                  <label className="label mb-1.5 block">THÀNH PHỐ</label>
+                  <label className="label mb-1.5 block">Thành phố</label>
                   <select
                     value={form.city}
                     onChange={(e) =>
@@ -4353,28 +6025,13 @@ function AccountScreen({
                     }
                     className="input w-full"
                   >
+                    <option value="">Chọn thành phố</option>
                     {CITIES.map((c) => (
                       <option key={c} value={c}>
                         {c}
                       </option>
                     ))}
                   </select>
-                </div>
-                <Field
-                  label="ĐỊA CHỈ NHẬN ĐỒ"
-                  value={form.address}
-                  onChange={(v) => setForm((f) => ({ ...f, address: v }))}
-                />
-                <div className="sm:col-span-2">
-                  <label className="label mb-1.5 block">GIỚI THIỆU</label>
-                  <textarea
-                    rows={2}
-                    value={form.bio}
-                    onChange={(e) =>
-                      setForm((f) => ({ ...f, bio: e.target.value }))
-                    }
-                    className="input w-full resize-none"
-                  />
                 </div>
                 <div className="sm:col-span-2 flex gap-3">
                   <button
@@ -4394,19 +6051,18 @@ function AccountScreen({
                 </div>
               </form>
             ) : (
-              <div className="grid sm:grid-cols-2 gap-5 text-sm">
-                {[
-                  ["HỌ TÊN", form.name],
-                  ["EMAIL", user.email],
-                  ["ĐIỆN THOẠI", form.phone],
-                  ["THÀNH PHỐ", form.city],
-                  ["ĐỊA CHỈ NHẬN ĐỒ", form.address],
-                ].map(([l, v]) => (
-                  <div key={l}>
-                    <p className="label mb-1">{l}</p>
-                    <p className="text-[#1A1A1A] font-medium">{v}</p>
-                  </div>
-                ))}
+              <div>
+                <InfoRow icon="user" label="Họ tên" value={form.name} onAdd={() => setEdit(true)} />
+                <InfoRow icon="mail" label="Email" value={user.email} />
+                <InfoRow icon="phone" label="Số điện thoại" value={form.phone} onAdd={() => setEdit(true)} addText="Thêm số điện thoại để chủ đồ liên hệ" />
+                <InfoRow icon="building" label="Thành phố" value={form.city} onAdd={() => setEdit(true)} addText="Chọn thành phố để xem đồ gần bạn" />
+                <InfoRow
+                  icon="shield"
+                  label="Xác minh danh tính"
+                  value={user.kycStatus === "verified" ? "Đã xác minh" : user.kycStatus === "pending" ? "Đang chờ duyệt" : ""}
+                  addText="Chưa xác minh"
+                  tone={user.kycStatus === "verified" ? "ok" : undefined}
+                />
               </div>
             )}
           </div>
@@ -4415,18 +6071,17 @@ function AccountScreen({
         {tab === "favorites" && (
           <div>
             {favItems.length === 0 ? (
-              <div className="bg-white rounded-2xl border border-[#EBEBEB] py-16 text-center">
-                <p className="text-4xl mb-3">♡</p>
-                <p className="font-display text-xl text-[#1A1A1A]">
-                  Chưa có sản phẩm yêu thích
-                </p>
-              </div>
+              <EmptyBox
+                icon="heart"
+                title="Chưa có sản phẩm yêu thích"
+                text="Bấm biểu tượng ♡ trên sản phẩm để lưu lại, lần sau tìm nhanh hơn."
+              />
             ) : (
               <div className="grid sm:grid-cols-2 gap-4">
                 {favItems.map((item) => (
                   <div
                     key={item.id}
-                    className="bg-white rounded-2xl border border-[#EBEBEB] flex overflow-hidden"
+                    className="mc-panel flex overflow-hidden"
                   >
                     <div
                       className="w-28 shrink-0 overflow-hidden bg-[#F0F0F0] cursor-pointer"
@@ -4572,7 +6227,7 @@ function KYCScreen({ user, onSubmit }: { user: User; onSubmit: () => void }) {
   const info = StatusInfo[user.kycStatus]
 
   return (
-    <div className="min-h-screen bg-[#F5F5F5]">
+    <div className="min-h-screen bg-[#FFF8F4]">
       <div className="max-w-2xl mx-auto px-6 py-10">
         <h1 className="font-display text-3xl text-[#1A1A1A] mb-2">
           Xác thực danh tính (KYC)
@@ -4749,6 +6404,7 @@ function OwnerProductsScreen({
   onDelete,
   onToggleStatus,
   onEdit,
+  rentals = [],
 }: {
   items: Item[]
   user: User
@@ -4756,132 +6412,229 @@ function OwnerProductsScreen({
   onDelete: (id: number) => void
   onToggleStatus: (id: number) => void
   onEdit: (item: Item) => void
+  rentals?: Rental[]
 }) {
   const mine = items.filter((i) => i.ownerId === user.id)
+  const [deleteItem, setDeleteItem] = useState<Item | null>(null)
+  const [query, setQuery] = useState("")
+  const [statusFilter, setStatusFilter] = useState("all")
+  const [page, setPage] = useState(1)
+  const pageSize = 8
+  const rentCount = (id: number) =>
+    rentals.filter((r) => r.itemId === id && r.status !== "cancelled").length
+  const totalRents = mine.reduce((s, i) => s + rentCount(i.id), 0)
+  const countBy = (st: string) => mine.filter((i) => st === "all" || i.status === st).length
+  const activeCount = mine.filter((item) => item.status === "active").length
+  const normalizedQuery = query.trim().toLocaleLowerCase("vi")
+  const filtered = mine.filter((item) => {
+    const matchesQuery =
+      !normalizedQuery ||
+      `${item.title} ${item.category} ${item.city}`
+        .toLocaleLowerCase("vi")
+        .includes(normalizedQuery)
+    return matchesQuery && (statusFilter === "all" || item.status === statusFilter)
+  })
+  const pageCount = Math.max(1, Math.ceil(filtered.length / pageSize))
+  const currentPage = Math.min(page, pageCount)
+  const visibleItems = filtered.slice(
+    (currentPage - 1) * pageSize,
+    currentPage * pageSize,
+  )
+
+  const statusMeta: Record<string, [string, string]> = {
+    active: ["Đang hiển thị", "mc-badge-green"],
+    pending_review: ["Chờ duyệt", "mc-badge-amber"],
+    rejected: ["Bị từ chối", "mc-badge-red"],
+    inactive: ["Đã ẩn", "bg-[#F1EEF0] text-[#6B6672]"],
+    draft: ["Bản nháp · chờ KYC", "bg-[#EEF2FF] text-[#3730A3]"],
+  }
+  const addButton =
+    user.kycStatus === "verified" || user.kycStatus === "pending" ? (
+      <button type="button" onClick={() => setScreen("owner_add")} className="mc-cta">
+        <Icon name="plus" size={18} stroke={2.4} /> Đăng sản phẩm mới
+      </button>
+    ) : (
+      <button type="button" onClick={() => setScreen("kyc")} className="mc-btn-soft !border-amber-300 !text-amber-700 inline-flex items-center gap-2">
+        <Icon name="id" size={16} /> Xác thực KYC để đăng đồ
+      </button>
+    )
+
   return (
-    <div className="min-h-screen bg-[#F5F5F5]">
-      <div className="max-w-5xl mx-auto px-6 py-10">
-        <div className="flex items-center justify-between mb-7">
-          <div>
-            <h1 className="font-display text-3xl text-[#1A1A1A]">
-              Sản phẩm của tôi
-            </h1>
-            <p className="text-sm text-[#737373] mt-1">
-              {mine.length} sản phẩm
-            </p>
-          </div>
-          {user.kycStatus === "verified" ? (
-            <button
-              onClick={() => setScreen("owner_add")}
-              className="btn-primary"
-            >
-              + Đăng sản phẩm mới
-            </button>
-          ) : (
-            <button
-              onClick={() => setScreen("kyc")}
-              className="btn-outline text-amber-700 border-amber-400"
-            >
-              ⚠ Xác thực KYC trước
-            </button>
-          )}
+    <div className="min-h-screen">
+      <ConfirmDialog
+        open={!!deleteItem}
+        title="Xóa sản phẩm?"
+        danger
+        confirmText="Xóa sản phẩm"
+        message={
+          <p>
+            <b className="text-[#1D1B26]">{deleteItem?.title}</b> sẽ bị xóa khỏi gian hàng. Đơn thuê cũ vẫn được giữ lại. Nếu chỉ muốn tạm
+            ngừng cho thuê, hãy dùng nút ẩn sản phẩm.
+          </p>
+        }
+        onConfirm={() => {
+          if (deleteItem) onDelete(deleteItem.id)
+        }}
+        onClose={() => setDeleteItem(null)}
+      />
+      <div className="mx-auto max-w-7xl px-5 py-9">
+        <PageHead icon="box" title="Sản phẩm của tôi" sub="Quản lý giá, trạng thái hiển thị và lượt thuê của từng món" action={addButton} />
+
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 mb-5">
+          <StatCard icon="box" tone="ic-blue" value={mine.length} label="Tổng sản phẩm" />
+          <StatCard icon="eye" tone="ic-green" value={activeCount} label="Đang hiển thị" />
+          <StatCard icon="clock" tone="ic-amber" value={countBy("pending_review")} label="Chờ duyệt" />
+          <StatCard icon="clipboard" tone="ic-orange" value={totalRents} label="Lượt thuê" />
         </div>
-        {mine.length === 0 ? (
-          <div className="bg-white rounded-2xl border border-[#EBEBEB] py-16 text-center">
-            <p className="text-4xl mb-3">📦</p>
-            <p className="font-display text-xl text-[#1A1A1A] mb-2">
-              Chưa có sản phẩm nào
-            </p>
-            <button
-              onClick={() =>
-                user.kycStatus === "verified"
-                  ? setScreen("owner_add")
-                  : setScreen("kyc")
-              }
-              className="btn-primary mt-2"
-            >
-              Đăng sản phẩm đầu tiên
-            </button>
-          </div>
-        ) : (
-          <div className="grid md:grid-cols-2 gap-5">
-            {mine.map((item) => (
-              <div
-                key={item.id}
-                className="bg-white rounded-2xl border border-[#EBEBEB] overflow-hidden"
+
+        <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between mb-4">
+          <div className="mc-tabs">
+            {([
+              ["all", "Tất cả"],
+              ["active", "Đang hiển thị"],
+              ["pending_review", "Chờ duyệt"],
+              ["inactive", "Đã ẩn"],
+              ["rejected", "Bị từ chối"],
+              ...(mine.some((i) => i.status === "draft") ? [["draft", "Bản nháp"]] : []),
+            ] as [string, string][]).map(([v, l]) => (
+              <button
+                key={v}
+                onClick={() => {
+                  setStatusFilter(v)
+                  setPage(1)
+                }}
+                className={`mc-tab ${statusFilter === v ? "is-active" : ""}`}
               >
-                <div className="aspect-[16/9] overflow-hidden bg-[#F0F0F0] relative">
-                  <img
-                    src={item.images[0]}
-                    alt={item.title}
-                    className="w-full h-full object-cover"
-                  />
-                  <div className="absolute top-3 left-3 flex gap-1.5">
-                    <Badge s={item.status} />
-                  </div>
-                  {item.status === "rejected" && item.adminRejectReason && (
-                    <div className="absolute bottom-0 left-0 right-0 bg-red-600/90 text-white text-xs px-3 py-2">
-                      Lý do từ chối: {item.adminRejectReason}
-                    </div>
-                  )}
-                </div>
-                <div className="p-5">
-                  <p className="text-xs font-mono text-[#737373] mb-1">
-                    {item.category} · {item.city}
-                  </p>
-                  <h3 className="font-display text-[#1A1A1A] text-lg leading-snug mb-3">
-                    {item.title}
-                  </h3>
-                  <div className="grid grid-cols-3 gap-2 text-center py-3 border-t border-b border-[#EBEBEB] mb-4">
-                    <div>
-                      <p className="label">GIÁ/NGÀY</p>
-                      <p className="font-mono text-[#FF5428] font-semibold text-sm">
-                        {fmt(item.dailyPrice)}
-                      </p>
-                    </div>
-                    <div>
-                      <p className="label">RATING</p>
-                      <p className="font-semibold text-sm">
-                        {item.rating > 0 ? `${item.rating} ★` : "—"}
-                      </p>
-                    </div>
-                    <div>
-                      <p className="label">LƯỢT THUÊ</p>
-                      <p className="font-semibold text-sm">
-                        {item.reviewCount}
-                      </p>
-                    </div>
-                  </div>
-                  <div className="flex gap-2">
-                    <button
-                      onClick={() => onToggleStatus(item.id)}
-                      className={`flex-1 text-sm py-2 rounded-xl border transition-colors ${
-                        item.status === "inactive"
-                          ? "border-emerald-400 text-emerald-700 hover:bg-emerald-50"
-                          : "border-[#E2E2E2] text-[#4A4A4A] hover:border-[#FF5428]"
-                      }`}
-                    >
-                      {item.status === "inactive" ? "Kích hoạt" : "Ẩn sản phẩm"}
-                    </button>
-                    <button
-                      onClick={() => onEdit(item)}
-                      className="px-4 text-sm py-2 rounded-xl border border-[#E2E2E2] text-[#4A4A4A] hover:border-[#FF5428] transition-colors"
-                    >
-                      Sửa
-                    </button>
-                    <button
-                      onClick={() =>
-                        confirm("Xóa sản phẩm này?") && onDelete(item.id)
-                      }
-                      className="px-4 text-sm py-2 rounded-xl border border-[#E2E2E2] text-[#737373] hover:border-red-400 hover:text-red-600 transition-colors"
-                    >
-                      Xóa
-                    </button>
-                  </div>
-                </div>
-              </div>
+                {l}
+                <span className="n">{countBy(v)}</span>
+              </button>
             ))}
           </div>
+          <label className="mc-header-search flex w-full lg:w-[280px]">
+            <Icon name="search" size={16} className="text-[#8A8693]" />
+            <input
+              value={query}
+              onChange={(event) => {
+                setQuery(event.target.value)
+                setPage(1)
+              }}
+              placeholder="Tìm theo tên sản phẩm..."
+              aria-label="Tìm sản phẩm"
+            />
+          </label>
+        </div>
+
+        {mine.length === 0 ? (
+          <EmptyBox
+            icon="box"
+            title="Chưa có sản phẩm nào"
+            text="Đăng món đồ đầu tiên. Sản phẩm sẽ hiển thị công khai sau khi quản trị viên duyệt."
+            action={{
+              label: user.kycStatus === "verified" ? "Đăng sản phẩm đầu tiên" : "Xác thực KYC",
+              onClick: () => setScreen(user.kycStatus === "verified" ? "owner_add" : "kyc"),
+            }}
+          />
+        ) : filtered.length === 0 ? (
+          <EmptyBox icon="search" title="Không tìm thấy sản phẩm" text="Thử từ khóa khác hoặc chọn mục trạng thái khác." />
+        ) : (
+          <>
+            <div className="space-y-3">
+              {visibleItems.map((item) => {
+                const [stLabel, stCls] = statusMeta[item.status] ?? statusMeta.inactive
+                const n = rentCount(item.id)
+                const canToggle = item.status === "active" || item.status === "inactive"
+                return (
+                  <div key={item.id} className="mc-row">
+                    {item.images[0] ? (
+                      <img src={imgUrl(item.images[0])} alt={item.title} />
+                    ) : (
+                      <span className="grid h-[76px] w-[96px] place-items-center rounded-xl bg-[#F6EEE9] text-[#C9B8AE]">
+                        <Icon name="box" size={26} />
+                      </span>
+                    )}
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h3 className="truncate text-[15px] font-bold text-[#1D1B26]">{item.title}</h3>
+                        <span className={`mc-badge ${stCls}`}>
+                          <span className="h-1.5 w-1.5 rounded-full bg-current" />
+                          {stLabel}
+                        </span>
+                      </div>
+                      <p className="mt-1 text-[13px] text-[#8A8693]">
+                        {item.category} · {item.city || "Chưa cập nhật khu vực"}
+                      </p>
+                      <p className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-[13px] text-[#55525F]">
+                        <span className="inline-flex items-center gap-1">
+                          <Icon name="clipboard" size={14} /> {n} lượt thuê
+                        </span>
+                        <span className="inline-flex items-center gap-1">
+                          <span className="text-[#FFB020]">★</span>
+                          {item.reviewCount > 0 ? `${item.rating.toFixed(1)} (${item.reviewCount} đánh giá)` : "Chưa có đánh giá"}
+                        </span>
+                      </p>
+                      {item.status === "rejected" && item.adminRejectReason && (
+                        <p className="mt-1.5 text-[13px] text-[#B42318]">Lý do từ chối: {item.adminRejectReason}</p>
+                      )}
+                    </div>
+                    <div className="mc-row-actions flex flex-wrap items-center justify-end gap-2">
+                      <p className="mr-2 text-right">
+                        <span className="block text-[17px] font-extrabold text-[#FF5428]">{fmt(item.dailyPrice)}</span>
+                        <span className="text-xs text-[#8A8693]">/ngày</span>
+                      </p>
+                      {canToggle && (
+                        <button
+                          type="button"
+                          onClick={() => onToggleStatus(item.id)}
+                          className={`mc-switch ${item.status === "active" ? "on" : ""}`}
+                          title={item.status === "active" ? "Đang hiển thị, bấm để ẩn" : "Đang ẩn, bấm để hiển thị"}
+                          aria-label={item.status === "active" ? "Ẩn sản phẩm" : "Hiển thị sản phẩm"}
+                        />
+                      )}
+                      <button type="button" onClick={() => onEdit(item)} className="mc-btn-soft">
+                        Chỉnh sửa
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDeleteItem(item)}
+                        className="mc-btn-danger"
+                        aria-label="Xóa sản phẩm"
+                      >
+                        Xóa
+                      </button>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+            {pageCount > 1 && (
+              <div className="mt-6 flex flex-wrap items-center justify-center gap-2 text-sm text-[#8A8693]">
+                <span className="mr-3">
+                  {(currentPage - 1) * pageSize + 1}–{Math.min(currentPage * pageSize, filtered.length)} / {filtered.length} sản phẩm
+                </span>
+                <button
+                  type="button"
+                  aria-label="Trang trước"
+                  disabled={currentPage === 1}
+                  onClick={() => setPage((current) => Math.max(1, current - 1))}
+                  className="grid h-10 w-10 place-items-center rounded-full border border-[#F1E4DC] bg-white text-lg disabled:opacity-40"
+                >
+                  ‹
+                </button>
+                <span className="grid h-10 min-w-10 place-items-center rounded-full bg-[#1D1B26] px-3 font-semibold text-white">
+                  {currentPage}
+                </span>
+                <button
+                  type="button"
+                  aria-label="Trang sau"
+                  disabled={currentPage >= pageCount}
+                  onClick={() => setPage((current) => Math.min(pageCount, current + 1))}
+                  className="grid h-10 w-10 place-items-center rounded-full border border-[#F1E4DC] bg-white text-lg disabled:opacity-40"
+                >
+                  ›
+                </button>
+              </div>
+            )}
+          </>
         )}
       </div>
     </div>
@@ -4915,12 +6668,13 @@ function AddProductScreen({
     title: "",
     category: CATEGORIES[0],
     description: "",
-    dailyPrice: "",
-    deposit: "",
     city: user.city,
     district: "",
     tags: "",
   })
+  const [variantForm, setVariantForm] = useState<VariantForm>(() => variantFormFrom())
+  const [variantError, setVariantError] = useState("")
+  const [delivery, setDelivery] = useState<DeliveryForm>(deliveryFormFrom())
   const [selectedImgs, setSelectedImgs] = useState<string[]>([])
   const [mainImg, setMainImg] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
@@ -4980,10 +6734,14 @@ function AddProductScreen({
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault()
     if (selectedImgs.length === 0) {
-      alert("Vui lòng chọn ít nhất 1 ảnh")
+      setImageError("Vui lòng chọn ít nhất 1 ảnh")
+      window.scrollTo({ top: 0, behavior: "smooth" })
       return
     }
     if (uploadingImages) return
+    const vErr = validateVariantForm(variantForm)
+    setVariantError(vErr)
+    if (vErr) return
     setSaving(true)
     const orderedImgs = mainImg
       ? [mainImg, ...selectedImgs.filter((i) => i !== mainImg)]
@@ -4991,8 +6749,8 @@ function AddProductScreen({
     try {
       await onSave({
         ...form,
-        dailyPrice: Number(form.dailyPrice),
-        deposit: Number(form.deposit),
+        ...deliveryPayload(delivery),
+        ...variantPayload(variantForm),
         images: orderedImgs,
         tags: form.tags
           .split(",")
@@ -5005,14 +6763,14 @@ function AddProductScreen({
         availability: "available",
         rating: 0,
         reviewCount: 0,
-      })
+      } as Partial<Item>)
     } finally {
       setSaving(false)
     }
   }
 
   return (
-    <div className="min-h-screen bg-[#F5F5F5]">
+    <div className="min-h-screen bg-[#FFF8F4]">
       <div className="max-w-3xl mx-auto px-6 py-10">
         <button
           onClick={onBack}
@@ -5205,22 +6963,19 @@ function AddProductScreen({
               onChange={(v) => setForm((f) => ({ ...f, district: v }))}
               placeholder="Quận 1, Hoàn Kiếm..."
             />
-            <Field
-              label="GIÁ THUÊ / NGÀY (₫) *"
-              value={form.dailyPrice}
-              onChange={(v) => setForm((f) => ({ ...f, dailyPrice: v }))}
-              type="number"
-              placeholder="450000"
+            <VariantEditor
+              value={variantForm}
+              onChange={(f) => {
+                setVariantForm(f)
+                setVariantError("")
+              }}
             />
-            <div className="sm:col-span-2">
-              <Field
-                label="ĐẶT CỌC (₫)"
-                value={form.deposit}
-                onChange={(v) => setForm((f) => ({ ...f, deposit: v }))}
-                type="number"
-                placeholder="1500000"
-              />
-            </div>
+            {variantError && (
+              <p role="alert" className="sm:col-span-2 -mt-2 rounded-xl bg-red-50 px-3 py-2 text-sm text-red-700">
+                {variantError}
+              </p>
+            )}
+            <DeliverySettings value={delivery} onChange={setDelivery} />
             <div className="sm:col-span-2">
               <label className="label mb-1.5 block">MÔ TẢ *</label>
               <textarea
@@ -5266,7 +7021,6 @@ function AddProductScreen({
                 saving ||
                 uploadingImages ||
                 !form.title ||
-                !form.dailyPrice ||
                 selectedImgs.length === 0
               }
               className="btn-primary flex-1 flex items-center justify-center gap-2 disabled:opacity-40"
@@ -5296,8 +7050,19 @@ function OwnerOrdersScreen({
 }) {
   const [filter, setFilter] = useState("ALL")
   const mine = rentals.filter((r) => r.ownerId === user.id)
-  const filtered =
-    filter === "ALL" ? mine : mine.filter((r) => r.status === filter)
+  const groups: [string, string, string[]][] = [
+    ["ALL", "Tất cả", []],
+    ["new", "Chờ xác nhận", ["pending_payment", "escrow_held"]],
+    ["confirmed", "Chờ giao đồ", ["confirmed"]],
+    ["active", "Đang thuê", ["item_received", "in_use"]],
+    ["returned", "Chờ kiểm tra đồ trả", ["returned", "disputed"]],
+    ["done", "Hoàn thành", ["deposit_refunded"]],
+    ["cancelled", "Đã hủy", ["cancelled"]],
+  ]
+  const inGroup = (r: Rental, g: string) =>
+    g === "ALL" || (groups.find(([k]) => k === g)?.[2] ?? []).includes(r.status as string)
+  const filtered = mine.filter((r) => inGroup(r, filter))
+  const pendingCount = mine.filter((r) => inGroup(r, "new")).length
 
   const ACTIONS: Record<string, {
     label: string
@@ -5308,14 +7073,14 @@ function OwnerOrdersScreen({
       {
         label: "Xác nhận thuê",
         next: "confirmed",
-        cls: "bg-[#7B9E87] text-white",
+        cls: "bg-[#12804F] text-white",
       },
     ],
     confirmed: [
       {
         label: "Xác nhận đã giao đồ",
         next: "item_received",
-        cls: "bg-[#1A1A1A] text-white",
+        cls: "bg-[#1D1B26] text-white",
       },
     ],
     item_received: [],
@@ -5333,136 +7098,228 @@ function OwnerOrdersScreen({
   }
 
   return (
-    <div className="min-h-screen bg-[#F5F5F5]">
+    <div className="min-h-screen bg-[#FFF8F4]">
       <div className="max-w-5xl mx-auto px-6 py-10">
-        <h1 className="font-display text-3xl text-[#1A1A1A] mb-6">
-          Quản lý đơn thuê đến
-        </h1>
-        <div className="flex flex-wrap gap-2 mb-6">
-          {[
-            ["ALL", "Tất cả"],
-            ["escrow_held", "Chờ xác nhận"],
-            ["confirmed", "Đã xác nhận"],
-            ["in_use", "Đang thuê"],
-            ["returned", "Chờ xác nhận trả"],
-            ["deposit_refunded", "Hoàn thành"],
-          ].map(([v, l]) => (
+        <PageHead
+          icon="clipboard"
+          title="Quản lý đơn thuê đến"
+          sub={pendingCount > 0 ? `Bạn có ${pendingCount} đơn mới đang chờ xác nhận` : "Xác nhận, giao đồ và kiểm tra đồ trả về tại đây"}
+        />
+        <div className="mc-tabs mb-5">
+          {groups.map(([v, l]) => (
             <button
               key={v}
               onClick={() => setFilter(v)}
-              className={`px-3 py-1.5 rounded-full text-sm border transition-all ${
-                filter === v
-                  ? "bg-[#1A1A1A] text-white border-[#2A1F1A]"
-                  : "border-[#E2E2E2] text-[#4A4A4A]"
-              }`}
+              className={`mc-tab ${filter === v ? "is-active" : ""}`}
             >
-              {l}{" "}
-              <span className="font-mono text-[10px] opacity-70">
-                (
-                {
-                  (v === "ALL" ? mine : mine.filter((r) => r.status === v))
-                    .length
-                }
-                )
-              </span>
+              {l}
+              <span className="n">{mine.filter((r) => inGroup(r, v)).length}</span>
             </button>
           ))}
         </div>
 
         {filtered.length === 0 ? (
-          <div className="bg-white rounded-2xl border border-[#EBEBEB] py-16 text-center">
-            <p className="text-4xl mb-3">📭</p>
-            <p className="font-display text-xl">Không có đơn</p>
-          </div>
+          <EmptyBox
+            icon="inbox"
+            title={mine.length === 0 ? "Chưa có đơn thuê nào" : "Không có đơn nào ở mục này"}
+            text={mine.length === 0 ? "Khi có người đặt thuê đồ của bạn, đơn sẽ hiện ở đây kèm thông báo." : "Thử chọn mục khác để xem các đơn còn lại."}
+          />
         ) : (
           <div className="space-y-4">
-            {filtered.map((r) => (
-              <div
-                key={r.id}
-                className="bg-white rounded-2xl border border-[#EBEBEB] overflow-hidden"
-              >
-                <div className="px-5 py-3 bg-[#F5F5F5] border-b border-[#EBEBEB] flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-3 text-xs font-mono text-[#737373]">
-                    <span className="font-semibold text-[#1A1A1A]">{r.id}</span>
-                    <span>· {r.renterName}</span>
-                    <span>· {toDisplay(r.createdAt)}</span>
+            {filtered.map((r) => {
+              const rentalMeta = r as Rental & {
+                recipientName?: string
+                recipientPhone?: string
+                recipientAddress?: string
+                note?: string
+              }
+
+              return (
+                <div
+                  key={r.id}
+                  className="mc-panel overflow-hidden"
+                >
+                  <div className="px-5 py-3 bg-[#FFFAF7] border-b border-[#F1E4DC] flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-3 text-xs font-mono text-[#737373]">
+                      <span className="font-semibold text-[#1A1A1A]">{r.id}</span>
+                      <span>· {r.renterName}</span>
+                      <span>· {toDisplay(r.createdAt)}</span>
+                    </div>
+                    <Badge s={r.status} />
                   </div>
-                  <Badge s={r.status} />
-                </div>
-                <div className="p-5 flex gap-4">
-                  <img
-                    src={r.itemImg}
-                    alt={r.itemTitle}
-                    className="w-16 h-16 rounded-xl object-cover bg-[#F0F0F0] shrink-0"
-                  />
-                  <div className="flex-1 min-w-0">
-                    <h3 className="font-semibold text-[#1A1A1A] truncate">
-                      {r.itemTitle}
-                    </h3>
-                    <p className="text-xs text-[#737373] mt-1">
-                      📅 {toDisplay(r.startDate)} → {toDisplay(r.endDate)} ·{" "}
-                      {r.days} ngày · 🎉 {r.eventType}
-                    </p>
-                    <p className="text-xs text-[#737373]">
-                      💳{" "}
-                      {
-                        PAYMENT_METHODS.find((p) => p.id === r.paymentMethod)
-                          ?.label
-                      }
-                    </p>
-                  </div>
-                  <div className="text-right shrink-0">
-                    <p className="font-mono text-[#FF5428] font-semibold">
-                      {fmt(r.rentalFee)}
-                    </p>
-                    <p className="text-xs text-[#737373]">
-                      +cọc {fmt(r.deposit)}
-                    </p>
-                    {r.status === "escrow_held" && (
-                      <p className="text-xs text-blue-600 mt-1 font-mono">
-                        🔒 Escrow
+                  <div className="p-5 flex gap-4">
+                    <img
+                      src={r.itemImg}
+                      alt={r.itemTitle}
+                      className="w-24 h-24 rounded-2xl object-cover bg-[#F6EEE9] shrink-0"
+                    />
+                    <div className="flex-1 min-w-0">
+                      <h3 className="font-bold text-[#1D1B26] truncate">
+                        {r.itemTitle}
+                        <PickBadge name={r.variantName} qty={r.quantity} />
+                      </h3>
+                      <p className="text-xs text-[#737373] mt-1">
+                        📅 {toDisplay(r.startDate)} → {toDisplay(r.endDate)} ·{" "}
+                        {r.days} ngày · 🎉 {r.eventType}
                       </p>
-                    )}
+                      <p className="text-xs text-[#737373]">
+                        💳{" "}
+                        {
+                          PAYMENT_METHODS.find((p) => p.id === r.paymentMethod)
+                            ?.label
+                        }
+                      </p>
+                      {(rentalMeta.recipientName ||
+                        rentalMeta.recipientPhone ||
+                        rentalMeta.recipientAddress) && (
+                        <p className="text-xs text-[#737373]">
+                          📦 Người nhận: {rentalMeta.recipientName || r.renterName}
+                          {rentalMeta.recipientPhone &&
+                            ` · ${rentalMeta.recipientPhone}`}
+                          {rentalMeta.recipientAddress &&
+                            ` · Giao đến: ${rentalMeta.recipientAddress}`}
+                          {rentalMeta.note ? ` · Ghi chú: ${rentalMeta.note}` : ""}
+                        </p>
+                      )}
+                    </div>
+                    <div className="text-right shrink-0">
+                      <p className="text-lg font-extrabold text-[#FF5428]">
+                        {fmt(r.rentalFee)}
+                      </p>
+                      {r.deposit > 0 && (
+                        <p className="text-xs text-[#8A8693]">
+                          + cọc {fmt(r.deposit)}
+                        </p>
+                      )}
+                      {r.status === "escrow_held" && (
+                        <p className="mt-1 inline-flex items-center gap-1 text-xs font-semibold text-[#2563EB]">
+                          <Icon name="shield" size={13} /> Tiền đang được giữ
+                        </p>
+                      )}
+                    </div>
                   </div>
+                  <CancelInfo rental={r} viewer="owner" />
+                  <OrderExtras rental={r} role="owner" />
+                  <RentalEvidence rentalId={r.id} status={r.status} />
+                  {(ACTIONS[r.status]?.length ?? 0) > 0 && (
+                    <div className="mc-order-actions px-5 pb-4 flex flex-wrap gap-2 justify-end">
+                      {r.status === "escrow_held" && (
+                        <button
+                          onClick={() => onUpdate(r.id, "cancelled")}
+                          className="text-sm border border-red-300 text-red-600 px-4 py-2 rounded-xl hover:bg-red-50 transition-colors"
+                        >
+                          Từ chối
+                        </button>
+                      )}
+                      {r.status === "confirmed" &&
+                        new Date(Date.now() - new Date().getTimezoneOffset() * 60000)
+                          .toISOString()
+                          .slice(0, 10) >= r.startDate && (
+                          <button
+                            onClick={() => onUpdate(r.id, "no_show" as unknown as RentalStatus)}
+                            className="text-sm border border-amber-400 text-amber-700 px-4 py-2 rounded-xl hover:bg-amber-50 transition-colors"
+                          >
+                            Khách không đến nhận
+                          </button>
+                        )}
+                      {ACTIONS[r.status]?.map((a) => (
+                        <button
+                          key={a.next}
+                          onClick={() => {
+                            onUpdate(r.id, a.next)
+                            addNotif(a.label + " " + r.id)
+                          }}
+                          className={`text-sm px-4 py-2 rounded-xl transition-colors hover:opacity-90 ${a.cls}`}
+                        >
+                          {a.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  {r.status === "deposit_refunded" && r.escrowReleasedAt && (
+                    <div className="px-5 pb-4 text-xs text-emerald-700 font-mono">
+                      ✓ Đã giải ngân tiền thuê vào {r.escrowReleasedAt}
+                    </div>
+                  )}
                 </div>
-                <OrderExtras rental={r} role="owner" />
-                {(ACTIONS[r.status]?.length ?? 0) > 0 && (
-                  <div className="px-5 pb-4 flex flex-wrap gap-2 justify-end">
-                    {r.status === "escrow_held" && (
-                      <button
-                        onClick={() => {
-                          onUpdate(r.id, "cancelled")
-                          addNotif(`Đã từ chối đơn ${r.id}`)
-                        }}
-                        className="text-sm border border-red-300 text-red-600 px-4 py-2 rounded-xl hover:bg-red-50 transition-colors"
-                      >
-                        Từ chối
-                      </button>
-                    )}
-                    {ACTIONS[r.status]?.map((a) => (
-                      <button
-                        key={a.next}
-                        onClick={() => {
-                          onUpdate(r.id, a.next)
-                          addNotif(a.label + " " + r.id)
-                        }}
-                        className={`text-sm px-4 py-2 rounded-xl transition-colors hover:opacity-90 ${a.cls}`}
-                      >
-                        {a.label}
-                      </button>
-                    ))}
-                  </div>
-                )}
-                {r.status === "deposit_refunded" && r.escrowReleasedAt && (
-                  <div className="px-5 pb-4 text-xs text-emerald-700 font-mono">
-                    ✓ Đã giải ngân tiền thuê vào {r.escrowReleasedAt}
-                  </div>
-                )}
-              </div>
-            ))}
+              )
+            })}
           </div>
         )}
       </div>
+    </div>
+  )
+}
+
+// ─── Thẻ ví gọn (khu chủ đồ): số dư + rút về ngân hàng ───
+function WalletQuickCard({ title = "Số dư ví Mượn.Chợ" }: { title?: string }) {
+  const [w, setW] = useState<WalletSummary | null>(null)
+  const [err, setErr] = useState("")
+  const [msg, setMsg] = useState("")
+  const [ask, setAsk] = useState(false)
+  const [busy, setBusy] = useState(false)
+  useEffect(() => {
+    api.wallet.get().then(setW).catch((e) => setErr(e.message))
+  }, [])
+  if (err) return <p className="mb-5 rounded-xl bg-red-50 px-3 py-2 text-sm text-red-700">{err}</p>
+  if (!w) return null
+  const bank = w.bank
+  async function withdrawAll() {
+    setBusy(true)
+    setErr("")
+    try {
+      const amount = w!.balance
+      const next = await api.wallet.withdraw()
+      setW(next)
+      setMsg(next.autoSimulate ? `Đã rút ${fmt(amount)} (mô phỏng)` : `Đã gửi yêu cầu rút ${fmt(amount)}, admin sẽ chuyển vào tài khoản của bạn`)
+    } catch (e: any) {
+      setErr(e.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <div className="mb-5">
+      <ConfirmDialog
+        open={ask}
+        title={`Rút ${fmt(w.balance)} về ngân hàng?`}
+        message={
+          bank.hasBank ? (
+            <p>
+              Chuyển về <b>{bank.bankName}</b> · {bank.accountNoMasked} · {bank.accountName}.{" "}
+              {w.autoSimulate ? "Đang ở chế độ demo: yêu cầu được duyệt mô phỏng ngay." : "Admin sẽ chuyển khoản và gửi mã giao dịch cho bạn."}
+            </p>
+          ) : null
+        }
+        confirmText="Rút tiền"
+        onConfirm={() => {
+          setAsk(false)
+          withdrawAll()
+        }}
+        onClose={() => setAsk(false)}
+      />
+      <div className="grid gap-4 rounded-2xl bg-[linear-gradient(120deg,#FF5428,#FF8A4C)] p-5 text-white sm:grid-cols-[1fr_auto] sm:items-center">
+        <div>
+          <p className="text-sm text-white/80">{title}</p>
+          <p className="font-display text-3xl font-bold" data-testid="wallet-quick-balance">
+            {fmt(w.balance)}
+          </p>
+          <p className="mt-1 text-xs text-white/85">
+            {w.pendingWithdraw > 0 && `Đang chờ chuyển về ngân hàng: ${fmt(w.pendingWithdraw)} · `}
+            {bank.hasBank ? `Rút về ${bank.bankName} ${bank.accountNoMasked}` : "Chưa có tài khoản nhận tiền: khai ở Tài khoản → Ví"}
+          </p>
+        </div>
+        <button
+          type="button"
+          className="h-11 rounded-xl bg-white px-5 text-sm font-bold text-[#C2410C] disabled:opacity-60"
+          disabled={busy || w.balance <= 0 || !bank.hasBank}
+          onClick={() => setAsk(true)}
+        >
+          {busy ? "Đang gửi…" : "Rút hết về ngân hàng"}
+        </button>
+      </div>
+      {msg && <p className="mt-2 rounded-xl bg-emerald-50 px-3 py-2 text-sm text-emerald-700">{msg}</p>}
+      <p className="mt-2 text-xs text-[#8A8693]">Muốn rút một phần hoặc xem lịch sử chi tiết: Tài khoản → Ví.</p>
     </div>
   )
 }
@@ -5482,41 +7339,39 @@ function OwnerPayoutsScreen({
     .filter((p) => p.status === "released")
     .reduce((s, p) => s + p.amount, 0)
   const pending = mine
-    .filter((p) => p.status === "pending")
+    .filter((p) => p.status === "pending" || p.status === "held")
+    .reduce((s, p) => s + p.amount, 0)
+  const transferred = mine
+    .filter((p) => p.transferredAt)
     .reduce((s, p) => s + p.amount, 0)
   return (
-    <div className="min-h-screen bg-[#F5F5F5]">
+    <div className="min-h-screen bg-[#FFF8F4]">
       <div className="max-w-3xl mx-auto px-6 py-10">
-        <h1 className="font-display text-3xl text-[#1A1A1A] mb-7">
-          Lịch sử giải ngân
-        </h1>
-        <div className="grid grid-cols-2 gap-4 mb-7">
-          <div className="bg-white rounded-2xl border border-[#EBEBEB] p-5">
-            <p className="label mb-2">ĐÃ GIẢI NGÂN</p>
-            <p className="font-display text-2xl font-semibold text-[#7B9E87]">
-              {fmt(released)}
+        <PageHead icon="wallet" title="Ví & giải ngân" sub="Tiền thuê được giữ đến khi đơn hoàn tất, rồi vào ví Mượn.Chợ để bạn tự rút" />
+        <WalletQuickCard />
+        <div className="grid sm:grid-cols-3 gap-3 mb-5">
+          <StatCard icon="check" tone="ic-green" value={fmt(released)} label="Đã giải ngân" />
+          <StatCard icon="clock" tone="ic-amber" value={fmt(pending)} label="Đang giữ, chờ trả đồ" />
+          <StatCard icon="wallet" tone="ic-blue" value={fmt(transferred)} label="Đã vào ví / đã chuyển" />
+        </div>
+        <div className="flex gap-3 rounded-2xl border border-[#D6E4FB] bg-[#F3F8FF] p-4 text-sm text-[#1E3A8A] mb-5">
+          <span className="flex h-9 w-9 flex-none items-center justify-center rounded-xl bg-white text-[#2563EB]">
+            <Icon name="shield" size={18} />
+          </span>
+          <div>
+            <p className="font-semibold mb-0.5">Tiền được giữ an toàn (escrow)</p>
+            <p className="text-[#3B4F7A]">
+              Tiền thuê được hệ thống giữ cho đến khi bạn xác nhận đã nhận lại đồ.
+              Khi giải ngân, tiền vào ví Mượn.Chợ của bạn. Bấm "Rút hết về ngân hàng"
+              để chuyển về tài khoản đã khai báo; quản trị viên chuyển khoản và gửi
+              thông báo kèm mã giao dịch.
             </p>
           </div>
-          <div className="bg-white rounded-2xl border border-[#EBEBEB] p-5">
-            <p className="label mb-2">ĐANG CHỜ GIẢI NGÂN</p>
-            <p className="font-display text-2xl font-semibold text-amber-600">
-              {fmt(pending)}
-            </p>
-            <p className="text-xs text-[#737373] mt-1">24–48h sau khi trả đồ</p>
-          </div>
         </div>
-        <div className="bg-blue-50 border border-blue-200 rounded-xl p-4 text-sm text-blue-800 mb-5">
-          <p className="font-semibold mb-1">🔒 Cơ chế Escrow</p>
-          <p>
-            Tiền thuê được giữ tạm thời. Giải ngân tự động trong 24–48h sau khi
-            Chủ xác nhận đã nhận lại đồ. Trong thời gian ân hạn, Renter vẫn có
-            thể khiếu nại.
-          </p>
-        </div>
-        <div className="bg-white rounded-2xl border border-[#EBEBEB] overflow-hidden">
-          <table className="w-full">
+        <div className="mc-panel overflow-hidden overflow-x-auto">
+          <table className="w-full min-w-[560px]">
             <thead>
-              <tr className="bg-[#F5F5F5] border-b border-[#EBEBEB]">
+              <tr className="bg-[#FFFAF7] border-b border-[#F1E4DC]">
                 {["Mã", "Sản phẩm", "Số tiền", "Trạng thái", "Thời gian"].map(
                   (h) => (
                     <th key={h} className="text-left px-5 py-3 label">
@@ -5531,16 +7386,16 @@ function OwnerPayoutsScreen({
                 <tr>
                   <td
                     colSpan={5}
-                    className="px-5 py-8 text-center text-sm text-[#737373]"
+                    className="px-5 py-10 text-center text-sm text-[#8A8693]"
                   >
-                    Chưa có giao dịch
+                    Chưa có khoản giải ngân nào. Tiền sẽ hiện ở đây sau khi có đơn được thanh toán.
                   </td>
                 </tr>
               ) : (
                 mine.map((p) => (
                   <tr
                     key={p.id}
-                    className="hover:bg-[#F5F5F5] transition-colors"
+                    className="hover:bg-[#FFFAF7] transition-colors"
                   >
                     <td className="px-5 py-3.5 text-xs font-mono text-[#737373]">
                       {p.id}
@@ -5548,11 +7403,15 @@ function OwnerPayoutsScreen({
                     <td className="px-5 py-3.5 text-sm text-[#1A1A1A] max-w-[160px] truncate">
                       {p.itemTitle}
                     </td>
-                    <td className="px-5 py-3.5 font-mono text-sm text-[#1A1A1A]">
+                    <td className="px-5 py-3.5 text-sm font-bold text-[#1D1B26]">
                       {fmt(p.amount)}
                     </td>
                     <td className="px-5 py-3.5">
-                      <Badge s={p.status} />
+                      {p.inWallet ? (
+                        <span className="rounded-full bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-700">Đã vào ví</span>
+                      ) : (
+                        <Badge s={p.status} />
+                      )}
                     </td>
                     <td className="px-5 py-3.5 text-xs text-[#737373] font-mono">
                       {p.releasedAt
@@ -5577,10 +7436,13 @@ function OwnerPayoutsScreen({
 // ═══════════════════════════════════════════════════════════════════════════════
 function BookingSuccessScreen({
   rental,
+  others = [],
   onViewOrders,
   onHome,
 }: {
   rental: Rental | null
+  /** Các đơn khác cùng lần thanh toán (đặt nhiều món từ giỏ) */
+  others?: Rental[]
   onViewOrders: () => void
   onHome: () => void
 }) {
@@ -5592,7 +7454,7 @@ function BookingSuccessScreen({
   if (!rental) return null
   const days = daysBetween(rental.startDate, rental.endDate)
   return (
-    <div className="min-h-screen bg-[#F5F5F5] flex items-center justify-center px-4 py-12 relative overflow-hidden">
+    <div className="min-h-screen bg-[#FFF8F4] flex items-center justify-center px-4 py-12 relative overflow-hidden">
       {confetti && (
         <div className="absolute inset-0 pointer-events-none overflow-hidden">
           {Array.from({ length: 24 }).map((_, i) => (
@@ -5634,7 +7496,7 @@ function BookingSuccessScreen({
               )}
             </div>
             <div>
-              <p className="font-semibold text-[#1A1A1A]">{rental.itemTitle}</p>
+              <p className="font-semibold text-[#1A1A1A]">{rental.itemTitle}<PickBadge name={rental.variantName} qty={rental.quantity} /></p>
               <p className="text-sm text-[#737373]">{rental.ownerName}</p>
             </div>
           </div>
@@ -5653,6 +7515,24 @@ function BookingSuccessScreen({
               </div>
             ))}
           </div>
+          {others.length > 0 && (
+            <div className="mt-5 border-t border-[#EBEBEB] pt-4">
+              <p className="mb-2 text-sm font-semibold text-[#1A1A1A]">
+                Cùng lần thanh toán ({others.length + 1} đơn · tổng {fmt([rental, ...others].reduce((s, r) => s + (r.total ?? 0), 0))})
+              </p>
+              <ul className="space-y-1.5">
+                {others.map((o) => (
+                  <li key={o.id} className="flex items-center justify-between gap-3 rounded-xl bg-[#F5F5F5] px-3 py-2 text-sm">
+                    <span className="min-w-0 truncate">
+                      <b>{o.id}</b> · {o.itemTitle}
+                      <PickBadge name={o.variantName} qty={o.quantity} />
+                    </span>
+                    <span className="shrink-0 font-mono">{fmt(o.total)}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
         </div>
         <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 text-sm text-amber-800 mb-6 text-left">
           <p className="font-semibold mb-1">
@@ -5691,8 +7571,9 @@ function EditProductScreen({
   const [title, setTitle] = useState(item.title)
   const [cat, setCat] = useState(item.category)
   const [city, setCity] = useState(item.city)
-  const [price, setPrice] = useState(String(item.dailyPrice))
-  const [deposit, setDeposit] = useState(String(item.deposit))
+  const [variantForm, setVariantForm] = useState<VariantForm>(() => variantFormFrom(item))
+  const [variantError, setVariantError] = useState("")
+  const [delivery, setDelivery] = useState<DeliveryForm>(deliveryFormFrom(item))
   const [desc, setDesc] = useState(item.description)
   const [images, setImages] = useState<string[]>(item.images ?? [])
   const [loading, setLoading] = useState(false)
@@ -5733,24 +7614,27 @@ function EditProductScreen({
   async function handleSave(e: React.FormEvent) {
     e.preventDefault()
     if (uploadingImages) return
+    const vErr = validateVariantForm(variantForm)
+    setVariantError(vErr)
+    if (vErr) return
     setLoading(true)
     try {
       await onSave({
         title,
         category: cat,
         city,
-        dailyPrice: Number(price),
-        deposit: Number(deposit),
+        ...variantPayload(variantForm),
         description: desc,
         images,
-      })
+        ...deliveryPayload(delivery),
+      } as Partial<Item>)
     } finally {
       setLoading(false)
     }
   }
 
   return (
-    <div className="min-h-screen bg-[#F5F5F5]">
+    <div className="min-h-screen bg-[#FFF8F4]">
       <div className="max-w-2xl mx-auto px-6 py-10">
         <button
           onClick={onBack}
@@ -5866,20 +7750,23 @@ function EditProductScreen({
                   ))}
                 </select>
               </div>
-              <Field
-                label="GIÁ THUÊ / NGÀY (VND) *"
-                value={price}
-                onChange={setPrice}
-                type="number"
-                placeholder="150000"
+            </div>
+            <div className="grid gap-2">
+              <VariantEditor
+                value={variantForm}
+                onChange={(f) => {
+                  setVariantForm(f)
+                  setVariantError("")
+                }}
               />
-              <Field
-                label="ĐẶT CỌC (VND)"
-                value={deposit}
-                onChange={setDeposit}
-                type="number"
-                placeholder="300000"
-              />
+              {variantError && (
+                <p role="alert" className="rounded-xl bg-red-50 px-3 py-2 text-sm text-red-700">
+                  {variantError}
+                </p>
+              )}
+            </div>
+            <div className="grid">
+              <DeliverySettings value={delivery} onChange={setDelivery} />
             </div>
             <div>
               <label className="label block mb-1.5">MÔ TẢ SẢN PHẨM</label>
@@ -5898,7 +7785,6 @@ function EditProductScreen({
                   loading ||
                   uploadingImages ||
                   !title ||
-                  !price ||
                   images.length === 0
                 }
                 className="btn-primary flex items-center justify-center gap-2 flex-1 disabled:opacity-40"
@@ -5928,278 +7814,169 @@ function OwnerAccountScreen({
   rentals,
   items,
   onUpdate,
-  onLogout,
+  ownerProfile,
+  onEditBank,
 }: {
   user: User
   rentals: Rental[]
   items: Item[]
   onUpdate: (u: User) => void
-  onLogout: () => void
+  onLogout?: () => void
+  ownerProfile?: OwnerProfile | null
+  onEditBank?: () => void
 }) {
-  const [tab, setTab] = useState<"profile" | "stats" | "settings">("profile")
+  const [tab, setTab] = useState<"profile" | "stats" | "security">("profile")
   const [name, setName] = useState(user.name)
-  const [city, setCity] = useState(user.city)
+  const [city, setCity] = useState(user.city ?? "")
+  const [phone, setPhone] = useState(user.phone ?? "")
   const [editing, setEditing] = useState(false)
-  const [notifyEmail, setNotifyEmail] = useState(true)
-  const [notifyPush, setNotifyPush] = useState(true)
-  const [autoApprove, setAutoApprove] = useState(false)
 
   const myItems = items.filter((i) => i.ownerId === user.id)
   const myRentals = rentals.filter((r) =>
     myItems.some((i) => i.id === r.itemId),
   )
+  // Thu nhập của chủ đồ = tiền thuê + phí giao (không gồm tiền cọc và phí dịch vụ)
+  const ownerIncome = (r: Rental) =>
+    r.rentalFee + ((r as Rental & { deliveryFee?: number }).deliveryFee ?? 0)
   const totalEarned = myRentals
     .filter((r) => r.status === "deposit_refunded")
-    .reduce((s, r) => s + r.total, 0)
+    .reduce((s, r) => s + ownerIncome(r), 0)
   const activeRentals = myRentals.filter((r) =>
-    ["confirmed", "in_use", "item_returned"].includes(r.status),
+    ["escrow_held", "confirmed", "item_received", "in_use", "returned"].includes(r.status),
   ).length
+  const rated = myItems.filter((i) => i.reviewCount > 0)
+  const avgRating = rated.length
+    ? (rated.reduce((s, i) => s + i.rating, 0) / rated.length).toFixed(1)
+    : "—"
+  const perItem = myItems
+    .map((item) => ({
+      item,
+      count: myRentals.filter((r) => r.itemId === item.id && r.status !== "cancelled").length,
+    }))
+    .sort((a, b) => b.count - a.count)
+  const maxCount = Math.max(1, ...perItem.map((p) => p.count))
+  const joined = memberSince(user.joinedAt)
 
   return (
-    <div className="min-h-screen bg-[#F5F5F5]">
+    <div className="min-h-screen">
       <div className="max-w-3xl mx-auto px-6 py-10">
-        <div className="flex items-center gap-4 mb-8">
-          <div className="w-16 h-16 rounded-full bg-[#FF5428] flex items-center justify-center text-white text-2xl font-display font-semibold">
-            {user.name[0]}
-          </div>
-          <div>
-            <h1 className="font-display text-2xl text-[#1A1A1A]">
-              {user.name}
-            </h1>
-            <p className="text-sm text-[#737373]">
-              Người cho thuê · {user.city}
-            </p>
-          </div>
-          <button
-            onClick={onLogout}
-            className="ml-auto text-sm text-red-500 hover:text-red-700 border border-red-200 px-3 py-1.5 rounded-lg hover:bg-red-50 transition-all"
-          >
-            Đăng xuất
-          </button>
+        <ProfileHero user={user} role="Chủ đồ" subtitle={joined ? `Thành viên từ ${joined}` : undefined} />
+
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 mb-6">
+          <StatCard icon="box" tone="ic-blue" value={myItems.filter((i) => i.status === "active").length} label="Sản phẩm đang đăng" />
+          <StatCard icon="clock" tone="ic-amber" value={activeRentals} label="Đơn đang diễn ra" />
+          <StatCard icon="wallet" tone="ic-green" value={fmt(totalEarned)} label="Thu nhập đơn hoàn tất" />
+          <StatCard icon="star" tone="ic-orange" value={avgRating} label={rated.length ? `Đánh giá TB (${rated.length} món)` : "Chưa có đánh giá"} />
         </div>
 
-        <div className="flex rounded-xl bg-[#F0F0F0] p-1 mb-6">
+        <div className="mc-tabs mb-5">
           {([
             ["profile", "Hồ sơ"],
-            ["stats", "Thống kê"],
-            ["settings", "Cài đặt"],
+            ["stats", "Hiệu suất cho thuê"],
+            ["security", "Bảo mật"],
           ] as const).map(([t, l]) => (
-            <button
-              key={t}
-              onClick={() => setTab(t)}
-              className={`flex-1 py-2 rounded-lg text-sm font-medium transition-all ${
-                tab === t ? "bg-white shadow text-[#1A1A1A]" : "text-[#737373]"
-              }`}
-            >
+            <button key={t} onClick={() => setTab(t)} className={`mc-tab ${tab === t ? "is-active" : ""}`}>
               {l}
             </button>
           ))}
         </div>
 
         {tab === "profile" && (
-          <div className="bg-white rounded-3xl border border-[#EBEBEB] p-6">
-            <div className="flex justify-between items-center mb-5">
-              <h3 className="font-display text-xl text-[#1A1A1A]">
-                Thông tin cá nhân
-              </h3>
-              <button
-                onClick={() => setEditing((v) => !v)}
-                className="text-sm text-[#FF5428] hover:underline"
-              >
-                {editing ? "Hủy" : "Chỉnh sửa"}
+          <div className="mc-panel p-6">
+            <div className="flex justify-between items-center mb-3">
+              <h3 className="text-lg font-bold text-[#1D1B26]">Thông tin chi tiết</h3>
+              <button onClick={() => setEditing((v) => !v)} className="mc-btn-soft">
+                {editing ? "Hủy" : "✎ Chỉnh sửa"}
               </button>
             </div>
-            <div className="grid grid-cols-2 gap-4">
-              {editing ? (
-                <>
-                  <Field
-                    label="HỌ TÊN"
-                    value={name}
-                    onChange={setName}
-                    placeholder="Tên của bạn"
-                  />
-                  <div>
-                    <label className="label block mb-1.5">THÀNH PHỐ</label>
-                    <select
-                      value={city}
-                      onChange={(e) => setCity(e.target.value)}
-                      className="input w-full"
-                    >
-                      {CITIES.map((c) => (
-                        <option key={c} value={c}>
-                          {c}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                </>
-              ) : (
-                <>
-                  {[
-                    ["HỌ TÊN", user.name],
-                    ["EMAIL", user.email],
-                    ["SỐ ĐT", user.phone || "Chưa cập nhật"],
-                    ["THÀNH PHỐ", user.city],
-                  ].map(([k, v]) => (
-                    <div key={k}>
-                      <p className="label mb-1">{k}</p>
-                      <p className="text-sm text-[#1A1A1A] font-medium">{v}</p>
-                    </div>
-                  ))}
-                </>
-              )}
-            </div>
-            {editing && (
-              <button
-                onClick={() => {
-                  onUpdate({ ...user, name, city })
-                  setEditing(false)
-                }}
-                className="btn-primary mt-5 px-6"
-              >
-                Lưu thay đổi
-              </button>
-            )}
-            <div className="mt-5 pt-5 border-t border-[#EBEBEB]">
-              <p className="label mb-2">TRẠNG THÁI KYC</p>
-              <div
-                className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg text-sm font-medium ${
-                  user.kycStatus === "verified"
-                    ? "bg-emerald-100 text-emerald-700"
-                    : user.kycStatus === "pending"
-                      ? "bg-amber-100 text-amber-700"
-                      : "bg-[#F0F0F0] text-[#4A4A4A]"
-                }`}
-              >
-                {user.kycStatus === "verified"
-                  ? "✓ Đã xác minh"
-                  : user.kycStatus === "pending"
-                    ? "⏳ Đang chờ duyệt"
-                    : "✗ Chưa xác minh"}
-              </div>
-            </div>
-          </div>
-        )}
-
-        {tab === "stats" && (
-          <div className="flex flex-col gap-4">
-            <div className="grid grid-cols-3 gap-4">
-              {[
-                [
-                  "Sản phẩm đang đăng",
-                  myItems.filter((i) => i.status === "active").length,
-                  "text-[#7B9E87]",
-                ],
-                ["Đơn đang hoạt động", activeRentals, "text-blue-600"],
-                ["Tổng doanh thu", fmt(totalEarned), "text-[#FF5428]"],
-              ].map(([l, v, c]) => (
-                <div
-                  key={String(l)}
-                  className="bg-white rounded-2xl border border-[#EBEBEB] p-5 text-center"
-                >
-                  <p className="label mb-2">{l}</p>
-                  <p className={`font-display text-2xl font-semibold ${c}`}>
-                    {v}
-                  </p>
+            {editing ? (
+              <div className="grid sm:grid-cols-2 gap-4 pt-2">
+                <Field label="Họ tên" value={name} onChange={setName} placeholder="Tên của bạn" />
+                <Field label="Số điện thoại" value={phone} onChange={setPhone} type="tel" />
+                <div>
+                  <label className="label block mb-1.5">Thành phố</label>
+                  <select value={city} onChange={(e) => setCity(e.target.value)} className="input w-full">
+                    <option value="">Chọn thành phố</option>
+                    {CITIES.map((c) => (
+                      <option key={c} value={c}>
+                        {c}
+                      </option>
+                    ))}
+                  </select>
                 </div>
-              ))}
-            </div>
-            <div className="bg-white rounded-3xl border border-[#EBEBEB] p-5">
-              <h3 className="font-display text-lg text-[#1A1A1A] mb-4">
-                Hiệu suất cho thuê
-              </h3>
-              <div className="flex flex-col gap-3">
-                {myItems.slice(0, 4).map((item) => {
-                  const count = myRentals.filter(
-                    (r) => r.itemId === item.id,
-                  ).length
-                  const pct = Math.min(100, count * 25)
-                  return (
-                    <div key={item.id}>
-                      <div className="flex justify-between text-sm mb-1">
-                        <span className="text-[#1A1A1A] truncate max-w-[70%]">
-                          {item.title}
-                        </span>
-                        <span className="text-[#737373]">{count} đơn</span>
-                      </div>
-                      <div className="h-2 bg-[#F0F0F0] rounded-full overflow-hidden">
-                        <div
-                          className="h-2 bg-[#FF5428] rounded-full transition-all"
-                          style={{ width: `${pct}%` }}
-                        />
-                      </div>
-                    </div>
-                  )
-                })}
-                {myItems.length === 0 && (
-                  <p className="text-sm text-[#737373] text-center py-4">
-                    Chưa có sản phẩm nào
-                  </p>
-                )}
-              </div>
-            </div>
-          </div>
-        )}
-
-        {tab === "settings" && (
-          <div className="flex flex-col gap-4">
-            <div className="bg-white rounded-3xl border border-[#EBEBEB] p-6">
-              <h3 className="font-display text-lg text-[#1A1A1A] mb-4">
-                Thông báo
-              </h3>
-              {[
-                ["Thông báo qua Email", notifyEmail, setNotifyEmail],
-                ["Thông báo Push", notifyPush, setNotifyPush],
-              ].map(([l, v, set]) => (
-                <div
-                  key={String(l)}
-                  className="flex items-center justify-between py-3 border-b border-[#EBEBEB] last:border-0"
-                >
-                  <p className="text-sm text-[#1A1A1A]">{l as string}</p>
+                <div className="sm:col-span-2">
                   <button
-                    onClick={() => (set as (v: boolean) => void)(!v as boolean)}
-                    className={`w-11 h-6 rounded-full transition-all relative ${
-                      v ? "bg-[#FF5428]" : "bg-[#E2E2E2]"
-                    }`}
+                    onClick={() => {
+                      onUpdate({ ...user, name, city, phone })
+                      setEditing(false)
+                    }}
+                    className="btn-primary px-6"
                   >
-                    <span
-                      className={`absolute top-1 w-4 h-4 bg-white rounded-full shadow transition-all ${
-                        v ? "left-6" : "left-1"
-                      }`}
-                    />
+                    Lưu thay đổi
                   </button>
                 </div>
-              ))}
-            </div>
-            <div className="bg-white rounded-3xl border border-[#EBEBEB] p-6">
-              <h3 className="font-display text-lg text-[#1A1A1A] mb-1">
-                Tự động duyệt đơn
-              </h3>
-              <p className="text-sm text-[#737373] mb-4">
-                Tự động xác nhận đơn thuê khi người thuê đã đặt cọc.
-              </p>
-              <div className="flex items-center justify-between">
-                <p className="text-sm text-[#1A1A1A]">Bật tự động duyệt</p>
-                <button
-                  onClick={() => setAutoApprove((v) => !v)}
-                  className={`w-11 h-6 rounded-full transition-all relative ${
-                    autoApprove ? "bg-[#FF5428]" : "bg-[#E2E2E2]"
-                  }`}
-                >
-                  <span
-                    className={`absolute top-1 w-4 h-4 bg-white rounded-full shadow transition-all ${
-                      autoApprove ? "left-6" : "left-1"
-                    }`}
-                  />
-                </button>
               </div>
+            ) : (
+              <div>
+                <InfoRow icon="user" label="Họ tên" value={user.name} onAdd={() => setEditing(true)} />
+                <InfoRow icon="mail" label="Email nhận thông báo" value={user.email} />
+                <InfoRow
+                  icon="wallet"
+                  label="Tài khoản nhận tiền"
+                  value={ownerProfile?.hasBank ? `${ownerProfile.bankName} · ${ownerProfile.bankAccountNoMasked} · ${ownerProfile.bankAccountName}` : ""}
+                  onAdd={onEditBank}
+                  addText="Thêm tài khoản để nhận tiền thuê"
+                  tone={ownerProfile?.hasBank ? "ok" : undefined}
+                />
+                {ownerProfile?.hasBank && (
+                  <div className="-mt-1 mb-2 flex justify-end">
+                    <button type="button" onClick={onEditBank} className="text-xs font-semibold text-[#FF5428] hover:underline">
+                      Đổi tài khoản nhận tiền (cần OTP)
+                    </button>
+                  </div>
+                )}
+                <InfoRow icon="phone" label="Số điện thoại" value={user.phone} onAdd={() => setEditing(true)} addText="Thêm số để người thuê liên hệ khi giao nhận" />
+                <InfoRow icon="building" label="Thành phố" value={user.city} onAdd={() => setEditing(true)} addText="Chọn thành phố bạn cho thuê" />
+                <InfoRow
+                  icon="shield"
+                  label="Xác minh KYC"
+                  value={user.kycStatus === "verified" ? "Đã xác minh" : user.kycStatus === "pending" ? "Đang chờ duyệt" : ""}
+                  addText={user.kycStatus === "rejected" ? "Bị từ chối, vui lòng gửi lại" : "Chưa xác minh"}
+                  tone={user.kycStatus === "verified" ? "ok" : undefined}
+                />
+              </div>
+            )}
+            <p className="mt-4 rounded-xl bg-[#FFF8F4] px-4 py-3 text-[13px] text-[#55525F]">
+              Hệ thống gửi email tới <strong>{user.email}</strong> khi có đơn mới, khi đơn được giao, trả và khi tiền được giải ngân.
+            </p>
+          </div>
+        )}
+
+        {tab === "security" && <ChangePasswordPanel user={user} />}
+
+        {tab === "stats" && (
+          <div className="mc-panel p-6">
+            <h3 className="text-lg font-bold text-[#1D1B26] mb-1">Lượt thuê theo sản phẩm</h3>
+            <p className="text-sm text-[#8A8693] mb-5">Tính các đơn đã đặt, không gồm đơn bị hủy</p>
+            <div className="flex flex-col gap-4">
+              {perItem.map(({ item, count }) => (
+                <div key={item.id} className="flex items-center gap-3">
+                  <img src={imgUrl(item.images[0])} alt="" className="h-11 w-11 flex-none rounded-xl object-cover bg-[#F6EEE9]" />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex justify-between text-sm mb-1.5">
+                      <span className="text-[#1D1B26] font-medium truncate max-w-[70%]">{item.title}</span>
+                      <span className="text-[#8A8693]">{count} đơn</span>
+                    </div>
+                    <div className="h-2 bg-[#F6EEE9] rounded-full overflow-hidden">
+                      <div className="h-2 rounded-full bg-gradient-to-r from-[#FF8A5C] to-[#FF5428]" style={{ width: `${(count / maxCount) * 100}%` }} />
+                    </div>
+                  </div>
+                </div>
+              ))}
+              {myItems.length === 0 && (
+                <p className="text-sm text-[#8A8693] text-center py-4">Chưa có sản phẩm nào</p>
+              )}
             </div>
-            <button
-              onClick={onLogout}
-              className="w-full py-3 rounded-xl border-2 border-red-200 text-red-600 hover:bg-red-50 transition-all text-sm font-medium"
-            >
-              Đăng xuất khỏi tài khoản
-            </button>
           </div>
         )}
       </div>
@@ -6282,21 +8059,194 @@ const SAMPLE_CONVOS: Conversation[] = [
   },
 ]
 
-function InboxScreen({ user }: { user: User }) {
+interface ChatImageDraft {
+  localId: number
+  conversationId: number
+  file: File
+  previewUrl: string
+  status: "compressing" | "uploading" | "uploaded" | "error"
+  progress: number
+  serverId?: string
+  error?: string
+}
+
+const MAX_CHAT_IMAGE_SIZE = 5 * 1024 * 1024
+const CHAT_IMAGE_TYPES = new Set(["image/jpeg", "image/png", "image/webp"])
+
+async function compressChatImage(file: File): Promise<File> {
+  const bitmap = await createImageBitmap(file)
+  try {
+    const maxSide = Math.max(bitmap.width, bitmap.height)
+    const baseScale = Math.min(1, 1600 / maxSide)
+    for (const scaleFactor of [1, 0.8, 0.6]) {
+      const scale = baseScale * scaleFactor
+      const canvas = document.createElement("canvas")
+      canvas.width = Math.max(1, Math.round(bitmap.width * scale))
+      canvas.height = Math.max(1, Math.round(bitmap.height * scale))
+      const context = canvas.getContext("2d")
+      if (!context) throw new Error("Không thể xử lý ảnh này.")
+      context.drawImage(bitmap, 0, 0, canvas.width, canvas.height)
+
+      for (const quality of [0.82, 0.68]) {
+        const blob = await new Promise<Blob | null>((resolve) =>
+          canvas.toBlob(resolve, "image/webp", quality),
+        )
+        if (!blob) throw new Error("Không thể nén ảnh này.")
+        if (blob.size <= MAX_CHAT_IMAGE_SIZE) {
+          const type = blob.type || "image/png"
+          const extension = type === "image/webp" ? "webp" : "png"
+          return new File([blob], `chat-${Date.now()}.${extension}`, { type })
+        }
+      }
+    }
+    throw new Error("Ảnh sau khi nén vẫn vượt quá 5MB.")
+  } finally {
+    bitmap.close()
+  }
+}
+
+function ChatAttachmentTile({
+ attachment,
+ alt,
+ onOpen,
+}: {
+ attachment: ChatAttachment
+ alt: string
+ onOpen: () => void
+}) {
+  const tileRef = useRef<HTMLButtonElement>(null)
+  const [shouldLoad, setShouldLoad] = useState(false)
+  const [imageUrl, setImageUrl] = useState("")
+  const [loadError, setLoadError] = useState(false)
+
+  useEffect(() => {
+    if (typeof IntersectionObserver === "undefined") {
+      setShouldLoad(true)
+      return
+    }
+    const tile = tileRef.current
+    if (!tile) return
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setShouldLoad(true)
+          observer.disconnect()
+        }
+      },
+      { rootMargin: "160px" },
+    )
+    observer.observe(tile)
+    return () => observer.disconnect()
+  }, [])
+
+  useEffect(() => {
+    if (!shouldLoad) return
+    let active = true
+    let objectUrl = ""
+    api.conversations
+      .attachmentBlob(attachment.url)
+      .then((blob) => {
+        if (!active) return
+        objectUrl = URL.createObjectURL(blob)
+        setImageUrl(objectUrl)
+      })
+      .catch(() => {
+        if (active) setLoadError(true)
+      })
+    return () => {
+      active = false
+      if (objectUrl) URL.revokeObjectURL(objectUrl)
+    }
+  }, [attachment.url, shouldLoad])
+
+  return (
+    <button
+      aria-busy={!imageUrl && !loadError}
+      aria-label={alt}
+      className="inbox-attachment-tile"
+      onClick={onOpen}
+      ref={tileRef}
+      type="button"
+    >
+      {imageUrl ? (
+        <img alt={alt} decoding="async" loading="lazy" src={imageUrl} />
+      ) : (
+        <span role={loadError ? "alert" : "status"}>
+          {loadError ? "Không tải được ảnh" : "Đang tải ảnh..."}
+        </span>
+      )}
+    </button>
+  )
+}
+
+function InboxScreen({
+  user,
+  onOpenProduct,
+}: {
+  user: User
+  onOpenProduct: (itemId: number) => void
+}) {
   type Conv = Awaited<ReturnType<typeof api.conversations.mine>>[number]
   type Msg = Awaited<ReturnType<typeof api.conversations.history>>[number]
   const [convos, setConvos] = useState<Conv[]>([])
   const [active, setActive] = useState<Conv | null>(null)
   const [messages, setMessages] = useState<Msg[]>([])
   const [input, setInput] = useState("")
+  const [query, setQuery] = useState("")
+  const [draftsByConversation, setDraftsByConversation] = useState<
+    Record<number, ChatImageDraft[]>
+  >({})
   const [error, setError] = useState("")
+  const [convoError, setConvoError] = useState("")
+  const [historyError, setHistoryError] = useState("")
+  const [loadingConvos, setLoadingConvos] = useState(true)
+  const [loadingHistory, setLoadingHistory] = useState(false)
+  const [mobileChatOpen, setMobileChatOpen] = useState(false)
+  const [isAtBottom, setIsAtBottom] = useState(true)
+  const [isDraggingImages, setIsDraggingImages] = useState(false)
+  const [isOpeningLightbox, setIsOpeningLightbox] = useState(false)
+  const [sendingWithAttachments, setSendingWithAttachments] = useState(false)
+  const [lightbox, setLightbox] = useState<{
+    images: LightboxImage[]
+    initialIndex: number
+  } | null>(null)
+  const messagesRef = useRef<HTMLDivElement>(null)
   const endRef = useRef<HTMLDivElement>(null)
+  const previousConversationId = useRef<number | null>(null)
+  const fileInputRef = useRef<HTMLInputElement>(null)
+  const nextDraftId = useRef(0)
+  const activeConversationRef = useRef<number | null>(null)
+  const draftsRef = useRef(draftsByConversation)
+  activeConversationRef.current = active?.id ?? null
+  draftsRef.current = draftsByConversation
+  const activeAttachments = active
+    ? draftsByConversation[active.id] ?? []
+    : []
+
+  useEffect(
+    () => () =>
+      Object.values(draftsRef.current)
+        .flat()
+        .forEach((draft) => URL.revokeObjectURL(draft.previewUrl)),
+    [],
+  )
+
+  useEffect(() => {
+    const objectUrls = lightbox?.images.map((image) => image.src) ?? []
+    return () => objectUrls.forEach((url) => URL.revokeObjectURL(url))
+  }, [lightbox])
 
   const loadConvos = useCallback(() => {
+    setLoadingConvos(true)
+    setConvoError("")
     api.conversations
       .mine()
       .then(setConvos)
-      .catch((e) => setError(e.message))
+      .catch((e) => {
+        setError(e.message)
+        setConvoError(e.message)
+      })
+      .finally(() => setLoadingConvos(false))
   }, [])
   useEffect(() => {
     loadConvos()
@@ -6304,30 +8254,238 @@ function InboxScreen({ user }: { user: User }) {
 
   useEffect(() => {
     if (!active) return
+    setLoadingHistory(true)
+    setError("")
+    setHistoryError("")
     const load = () =>
       api.conversations
         .history(active.id)
         .then(setMessages)
-        .catch(() => {})
+        .catch((e) => {
+          setError(e.message)
+          setHistoryError(e.message)
+        })
+        .finally(() => setLoadingHistory(false))
     load()
     const t = setInterval(load, 5000)
     return () => clearInterval(t)
   }, [active?.id])
 
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: "smooth" })
-  }, [messages.length])
+    const conversationChanged =
+      previousConversationId.current !== (active?.id ?? null)
+    previousConversationId.current = active?.id ?? null
+    if (!active || (!isAtBottom && !conversationChanged)) return
+    const container = messagesRef.current
+    if (container) {
+      container.scrollTo({ top: container.scrollHeight, behavior: "smooth" })
+    }
+  }, [active?.id, isAtBottom, messages.length])
+
+  function updateDraft(
+    conversationId: number,
+    localId: number,
+    updates: Partial<ChatImageDraft>,
+  ) {
+    setDraftsByConversation((current) => ({
+      ...current,
+      [conversationId]: (current[conversationId] ?? []).map((draft) =>
+        draft.localId === localId ? { ...draft, ...updates } : draft,
+      ),
+    }))
+  }
+
+  async function uploadDraft(
+    conversationId: number,
+    localId: number,
+    file: File,
+  ) {
+    updateDraft(conversationId, localId, {
+      status: "compressing",
+      progress: 0,
+      error: undefined,
+    })
+    try {
+      const compressed = await compressChatImage(file)
+      updateDraft(conversationId, localId, {
+        file: compressed,
+        status: "uploading",
+      })
+      const uploaded = await api.conversations.uploadAttachment(
+        conversationId,
+        compressed,
+        (progress) => updateDraft(conversationId, localId, { progress }),
+      )
+      updateDraft(conversationId, localId, {
+        status: "uploaded",
+        progress: 100,
+        serverId: uploaded.id,
+      })
+    } catch (e: any) {
+      updateDraft(conversationId, localId, {
+        status: "error",
+        error: e.message || "Không thể tải ảnh lên.",
+      })
+    }
+  }
+
+  function addImageFiles(files: FileList | File[]) {
+    if (!active || sendingWithAttachments) return
+    setError("")
+    const currentDrafts = draftsByConversation[active.id] ?? []
+    const availableSlots = Math.max(0, 5 - currentDrafts.length)
+    if (availableSlots === 0) {
+      setError("Mỗi tin nhắn chỉ được gửi tối đa 5 ảnh.")
+      return
+    }
+
+    const accepted: ChatImageDraft[] = []
+    for (const file of Array.from(files)) {
+      if (accepted.length >= availableSlots) {
+        setError("Mỗi tin nhắn chỉ được gửi tối đa 5 ảnh.")
+        break
+      }
+      if (!CHAT_IMAGE_TYPES.has(file.type)) {
+        setError("Chỉ chấp nhận ảnh JPG, PNG hoặc WEBP.")
+        continue
+      }
+      if (file.size > MAX_CHAT_IMAGE_SIZE) {
+        setError("Mỗi ảnh không được vượt quá 5MB.")
+        continue
+      }
+      accepted.push({
+        localId: ++nextDraftId.current,
+        conversationId: active.id,
+        file,
+        previewUrl: URL.createObjectURL(file),
+        status: "compressing",
+        progress: 0,
+      })
+    }
+
+    if (accepted.length === 0) return
+    setDraftsByConversation((current) => ({
+      ...current,
+      [active.id]: [...(current[active.id] ?? []), ...accepted],
+    }))
+    accepted.forEach((draft) => {
+      void uploadDraft(draft.conversationId, draft.localId, draft.file)
+    })
+  }
+
+  function removeImageDraft(draft: ChatImageDraft) {
+    setDraftsByConversation((current) => ({
+      ...current,
+      [draft.conversationId]: (current[draft.conversationId] ?? []).filter(
+        (item) => item.localId !== draft.localId,
+      ),
+    }))
+    URL.revokeObjectURL(draft.previewUrl)
+    if (draft.serverId) {
+      void api.conversations
+        .deletePendingAttachment(draft.conversationId, draft.serverId)
+        .catch((e) => setError(e.message))
+    }
+  }
+
+  async function openMessageImages(
+    attachments: ChatAttachment[],
+    initialIndex: number,
+  ) {
+    setIsOpeningLightbox(true)
+    try {
+      const blobs = await Promise.all(
+        attachments.map((attachment) =>
+          api.conversations.attachmentBlob(attachment.url),
+        ),
+      )
+      const images = blobs.map((blob, index) => {
+        const type = attachments[index].contentType
+        const extension = type === "image/png" ? "png" : type === "image/webp" ? "webp" : "jpg"
+        return {
+          src: URL.createObjectURL(blob),
+          alt: `Ảnh ${index + 1} trong tin nhắn`,
+          downloadName: `muon-cho-chat-${index + 1}.${extension}`,
+        }
+      })
+      setLightbox({ images, initialIndex })
+    } catch (e: any) {
+      setError(e.message || "Không thể mở ảnh.")
+    } finally {
+      setIsOpeningLightbox(false)
+    }
+  }
 
   async function sendMsg() {
-    if (!input.trim() || !active) return
+    if (!active) return
+    const conversationId = active.id
+    const attachments = draftsByConversation[conversationId] ?? []
+    if (attachments.length > 0 && sendingWithAttachments) return
+    if (!input.trim() && attachments.length === 0) return
+    if (
+      attachments.some(
+        (attachment) =>
+          attachment.status !== "uploaded" || !attachment.serverId,
+      )
+    ) {
+      setError("Hãy đợi ảnh tải xong hoặc thử tải lại ảnh bị lỗi.")
+      return
+    }
+    const attachmentIds = attachments
+      .map((attachment) => attachment.serverId)
+      .filter((id): id is string => Boolean(id))
+    if (attachments.length > 0) setSendingWithAttachments(true)
     try {
-      const m = await api.conversations.send(active.id, input.trim())
-      setMessages((ms) => [...ms, m])
-      setInput("")
+      const m = attachments.length
+        ? await api.conversations.sendWithAttachments(
+            conversationId,
+            input.trim(),
+            attachmentIds,
+          )
+        : await api.conversations.send(conversationId, input.trim())
+      if (
+        attachments.length === 0 ||
+        activeConversationRef.current === conversationId
+      ) {
+        setMessages((ms) => [...ms, m])
+      }
+      if (
+        attachments.length === 0 ||
+        activeConversationRef.current === conversationId
+      ) {
+        setInput("")
+      }
+      if (attachments.length > 0) {
+        attachments.forEach((attachment) =>
+          URL.revokeObjectURL(attachment.previewUrl),
+        )
+        setDraftsByConversation((current) => {
+          const next = { ...current }
+          delete next[conversationId]
+          return next
+        })
+      }
       loadConvos()
     } catch (e: any) {
       setError(e.message)
+    } finally {
+      if (attachments.length > 0) setSendingWithAttachments(false)
     }
+  }
+
+  function retryHistory() {
+    if (!active) return
+    setLoadingHistory(true)
+    setError("")
+    setHistoryError("")
+    api.conversations
+      .history(active.id)
+      .then(setMessages)
+      .catch((e) => {
+        setError(e.message)
+        setHistoryError(e.message)
+      })
+      .finally(() => setLoadingHistory(false))
   }
   const time = (s: string) =>
     new Date(s).toLocaleTimeString("vi-VN", {
@@ -6335,116 +8493,554 @@ function InboxScreen({ user }: { user: User }) {
       minute: "2-digit",
     })
 
+  const dayLabel = (s: string) =>
+    new Date(s).toLocaleDateString("vi-VN", {
+      weekday: "long",
+      day: "numeric",
+      month: "long",
+      year: "numeric",
+    })
+  const dateKey = (s: string) => new Date(s).toLocaleDateString("vi-VN")
+  const conversationTime = (s: string) => {
+    if (!s) return ""
+    const date = new Date(s)
+    if (Number.isNaN(date.getTime())) return ""
+    return date.toDateString() === new Date().toDateString()
+      ? time(s)
+      : date.toLocaleDateString("vi-VN", { day: "2-digit", month: "2-digit" })
+  }
+  const filteredConversations = convos.filter((conversation) =>
+    `${conversation.otherUserName} ${conversation.itemTitle} ${conversation.lastMessagePreview}`
+      .toLocaleLowerCase("vi")
+      .includes(query.trim().toLocaleLowerCase("vi")),
+  )
+
+  function handleMessagesScroll() {
+    const container = messagesRef.current
+    if (!container) return
+    const atBottom =
+      container.scrollHeight - container.scrollTop - container.clientHeight < 72
+    setIsAtBottom((current) => (current === atBottom ? current : atBottom))
+  }
+
+  function scrollToLatest() {
+    const container = messagesRef.current
+    if (container) {
+      container.scrollTo({ top: container.scrollHeight, behavior: "smooth" })
+    } else {
+      endRef.current?.scrollIntoView({ behavior: "smooth" })
+    }
+    setIsAtBottom(true)
+  }
+
   return (
-    <div className="min-h-screen bg-[#F5F5F5]">
-      <div className="max-w-5xl mx-auto px-4 py-8">
-        <h1 className="font-display text-3xl text-[#1A1A1A] mb-6">Hộp thư</h1>
-        {error && <p className="text-red-600 text-sm mb-3">{error}</p>}
-        <div
-          className="bg-white rounded-3xl border border-[#EBEBEB] overflow-hidden flex"
-          style={{ height: "70vh" }}
-        >
-          <div className="w-80 border-r border-[#EBEBEB] overflow-y-auto flex-shrink-0">
-            {convos.length === 0 && (
-              <p className="p-6 text-sm text-[#737373]">
-                Chưa có cuộc trò chuyện
-              </p>
-            )}
-            {convos.map((c) => (
-              <button
-                key={c.id}
-                onClick={() => setActive(c)}
-                className={`w-full flex gap-3 p-4 text-left border-b border-[#EBEBEB]/50 hover:bg-[#F5F5F5] ${
-                  active?.id === c.id ? "bg-[#F5F5F5]" : ""
-                }`}
-              >
-                <div className="w-10 h-10 rounded-full bg-[#FF5428] flex items-center justify-center text-white font-semibold flex-shrink-0">
-                  {c.otherUserName[0]}
-                </div>
-                <div className="min-w-0 flex-1">
-                  <p className="text-sm font-semibold text-[#1A1A1A] truncate">
-                    {c.otherUserName}
-                  </p>
-                  <p className="text-xs text-[#737373] truncate">
-                    {c.itemTitle}
-                  </p>
-                  <p className="text-xs text-[#4A4A4A] truncate mt-0.5">
-                    {c.lastMessagePreview}
-                  </p>
-                </div>
-                {c.unreadCount > 0 && (
-                  <span className="w-5 h-5 rounded-full bg-[#FF5428] text-white text-[10px] flex items-center justify-center font-bold">
-                    {c.unreadCount}
-                  </span>
-                )}
-              </button>
-            ))}
+    <main className="inbox-screen min-h-screen bg-[#FFF8F4]">
+      <div className="inbox-shell mx-auto max-w-7xl px-4 py-6 sm:px-6 sm:py-8">
+        <div className="inbox-page-heading">
+          <div>
+            <p className="inbox-eyebrow">TIN NHẮN</p>
+            <h1 className="font-display text-3xl font-semibold text-[#101b34]">
+              Hộp thư
+            </h1>
           </div>
-          {active ? (
-            <div className="flex-1 flex flex-col">
-              <div className="p-4 border-b border-[#EBEBEB]">
-                <p className="font-semibold text-sm text-[#1A1A1A]">
-                  {active.otherUserName}
-                </p>
-                <p className="text-xs text-[#737373]">{active.itemTitle}</p>
+          <p className="inbox-heading-caption">
+            Trao đổi trực tiếp về sản phẩm bạn quan tâm
+          </p>
+        </div>
+        {error && (
+          <p className="inbox-error mb-3" role="alert">
+            {error}
+          </p>
+        )}
+        <Card className="inbox-layout">
+          <aside
+            className={`inbox-sidebar ${mobileChatOpen ? "inbox-mobile-list-hidden" : ""}`}
+            aria-label="Danh sách cuộc trò chuyện"
+          >
+            <div className="inbox-sidebar-heading">
+              <div>
+                <h2>Cuộc trò chuyện</h2>
+                <p>{convos.length} hội thoại</p>
               </div>
-              <div className="flex-1 overflow-y-auto p-4 flex flex-col gap-3">
-                {messages.map((m) => {
-                  const mine = m.senderId === user.id
-                  return (
-                    <div
-                      key={m.id}
-                      className={`flex ${
-                        mine ? "justify-end" : "justify-start"
-                      }`}
-                    >
-                      <div
-                        className={`max-w-[65%] rounded-2xl px-4 py-2.5 text-sm ${
-                          mine
-                            ? "bg-[#FF5428] text-white rounded-br-sm"
-                            : "bg-[#F0F0F0] text-[#1A1A1A] rounded-bl-sm"
-                        }`}
-                      >
-                        <p>{m.content}</p>
-                        <p
-                          className={`text-[10px] mt-1 ${
-                            mine ? "text-white/70" : "text-[#737373]"
-                          }`}
-                        >
-                          {time(m.createdAt)}
-                        </p>
+              <span className="inbox-count">{convos.length}</span>
+            </div>
+            <label className="inbox-search-wrap">
+              <span aria-hidden="true" className="inbox-search-icon">⌕</span>
+              <span className="sr-only">Tìm cuộc trò chuyện</span>
+              <Input
+                type="search"
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                className="inbox-search"
+                placeholder="Tìm người hoặc sản phẩm..."
+              />
+            </label>
+            <div className="inbox-conversation-list">
+              {loadingConvos ? (
+                <div aria-label="Đang tải cuộc trò chuyện" role="status">
+                  {[0, 1, 2, 3].map((row) => (
+                    <div className="inbox-conversation-skeleton" key={row}>
+                      <Skeleton className="h-11 w-11 rounded-full" />
+                      <div className="min-w-0 flex-1 space-y-2">
+                        <Skeleton className="h-3 w-2/3" />
+                        <Skeleton className="h-3 w-1/2" />
+                        <Skeleton className="h-3 w-4/5" />
                       </div>
                     </div>
-                  )
-                })}
+                  ))}
+                </div>
+              ) : convoError ? (
+                <EmptyState
+                  action={
+                    <Button
+                      onClick={loadConvos}
+                      type="button"
+                      variant="secondary"
+                    >
+                      Thử tải lại
+                    </Button>
+                  }
+                  className="inbox-list-empty"
+                  description={convoError}
+                  title="Không tải được cuộc trò chuyện"
+                />
+              ) : convos.length === 0 ? (
+                <EmptyState
+                  className="inbox-list-empty"
+                  description="Các cuộc trò chuyện về sản phẩm sẽ hiển thị tại đây."
+                  icon="💬"
+                  title="Chưa có cuộc trò chuyện"
+                />
+              ) : filteredConversations.length === 0 ? (
+                <EmptyState
+                  className="inbox-list-empty"
+                  description="Thử tìm bằng tên người hoặc tên sản phẩm khác."
+                  title="Không tìm thấy cuộc trò chuyện"
+                />
+              ) : (
+                filteredConversations.map((conversation) => (
+                  <button
+                    aria-current={
+                      active?.id === conversation.id ? "true" : undefined
+                    }
+                    className={`inbox-conversation ${
+                      active?.id === conversation.id
+                        ? "inbox-conversation--active"
+                        : ""
+                    }`}
+                    key={conversation.id}
+                    onClick={() => {
+                      if (active?.id !== conversation.id) {
+                        setLoadingHistory(true)
+                        setHistoryError("")
+                        setError("")
+                      }
+                      setActive(conversation)
+                      setMobileChatOpen(true)
+                      setIsAtBottom(true)
+                    }}
+                    type="button"
+                  >
+                    <span className="inbox-avatar">
+                      {(conversation.otherUserName || "?").charAt(0)}
+                    </span>
+                    <span className="inbox-conversation-content">
+                      <span className="inbox-conversation-topline">
+                        <span className="inbox-conversation-name">
+                          {conversation.otherUserName}
+                        </span>
+                        <span className="inbox-conversation-time">
+                          {conversationTime(conversation.lastMessageAt)}
+                        </span>
+                      </span>
+                      <span className="inbox-product-tag">
+                        {conversation.itemImage ? (
+                          <img
+                            alt=""
+                            loading="lazy"
+                            src={imgUrl(conversation.itemImage)}
+                          />
+                        ) : (
+                          <span aria-hidden="true">📦</span>
+                        )}
+                        <span>{conversation.itemTitle}</span>
+                      </span>
+                      <span className="inbox-conversation-preview">
+                        {conversation.lastMessagePreview || "Chưa có tin nhắn"}
+                      </span>
+                    </span>
+                    {conversation.unreadCount > 0 && (
+                      <span
+                        aria-label={`${conversation.unreadCount} tin nhắn chưa đọc`}
+                        className="inbox-unread-count"
+                      >
+                        {conversation.unreadCount}
+                      </span>
+                    )}
+                  </button>
+                ))
+              )}
+            </div>
+          </aside>
+
+          {active ? (
+            <section
+              aria-label={`Trò chuyện với ${active.otherUserName}`}
+              className={`inbox-chat-panel ${mobileChatOpen ? "" : "inbox-mobile-chat-hidden"} ${isDraggingImages ? "inbox-chat-panel--dragging" : ""}`}
+              onDragOver={(event) => {
+                if (Array.from(event.dataTransfer.types).includes("Files")) {
+                  event.preventDefault()
+                  setIsDraggingImages(true)
+                }
+              }}
+              onDragLeave={() => setIsDraggingImages(false)}
+              onDrop={(event) => {
+                event.preventDefault()
+                setIsDraggingImages(false)
+                addImageFiles(event.dataTransfer.files)
+              }}
+            >
+              {isDraggingImages && (
+                <div className="inbox-drop-overlay" role="status">
+                  Thả ảnh vào đây
+                </div>
+              )}
+              <header className="inbox-chat-header">
+                <Button
+                  className="inbox-mobile-back"
+                  onClick={() => setMobileChatOpen(false)}
+                  type="button"
+                  variant="ghost"
+                >
+                  ← Hộp thư
+                </Button>
+                <span className="inbox-avatar inbox-chat-avatar">
+                  {(active.otherUserName || "?").charAt(0)}
+                </span>
+                <div className="inbox-chat-person">
+                  <h2>{active.otherUserName}</h2>
+                  <p>Đang trao đổi về sản phẩm</p>
+                </div>
+                <Button
+                  className="inbox-active-product"
+                  onClick={() => onOpenProduct(active.itemId)}
+                  type="button"
+                  variant="secondary"
+                >
+                  {active.itemImage ? (
+                    <img alt="" loading="lazy" src={imgUrl(active.itemImage)} />
+                  ) : (
+                    <span aria-hidden="true">📦</span>
+                  )}
+                  <span>{active.itemTitle}</span>
+                  <span aria-hidden="true">↗</span>
+                </Button>
+              </header>
+
+              <div
+                className="inbox-message-list"
+                onScroll={handleMessagesScroll}
+                ref={messagesRef}
+                role="log"
+                aria-label="Tin nhắn"
+                aria-relevant="additions"
+              >
+                {loadingHistory ? (
+                  <div className="inbox-message-loading" role="status">
+                    {[0, 1, 2].map((row) => (
+                      <Skeleton
+                        className={`inbox-message-skeleton ${
+                          row % 2 ? "inbox-message-skeleton--right" : ""
+                        }`}
+                        key={row}
+                      />
+                    ))}
+                  </div>
+                ) : historyError ? (
+                  <EmptyState
+                    action={
+                      <Button
+                        onClick={retryHistory}
+                        type="button"
+                        variant="secondary"
+                      >
+                        Thử tải lại
+                      </Button>
+                    }
+                    className="inbox-message-empty"
+                    description={historyError}
+                    title="Không tải được tin nhắn"
+                  />
+                ) : messages.length === 0 ? (
+                  <EmptyState
+                    className="inbox-message-empty"
+                    description="Gửi tin nhắn để bắt đầu trao đổi về sản phẩm."
+                    icon="✉"
+                    title="Chưa có tin nhắn"
+                  />
+                ) : (
+                  messages.map((message, index) => {
+                    const mine = message.senderId === user.id
+                    const previous = messages[index - 1]
+                    const next = messages[index + 1]
+                    const groupedBefore =
+                      previous?.senderId === message.senderId &&
+                      dateKey(previous.createdAt) === dateKey(message.createdAt)
+                    const groupedAfter =
+                      next?.senderId === message.senderId &&
+                      dateKey(next.createdAt) === dateKey(message.createdAt)
+                    const newDay =
+                      !previous ||
+                      dateKey(previous.createdAt) !== dateKey(message.createdAt)
+
+                    return (
+                      <div key={message.id}>
+                        {newDay && (
+                          <div className="inbox-day-separator">
+                            <span>{dayLabel(message.createdAt)}</span>
+                          </div>
+                        )}
+                        <div
+                          className={`inbox-message-row ${
+                            mine
+                              ? "inbox-message-row--mine"
+                              : "inbox-message-row--other"
+                          } ${groupedBefore ? "inbox-message-row--grouped" : ""}`}
+                        >
+                          {!mine && (
+                            <span
+                              aria-hidden="true"
+                              className={`inbox-message-avatar ${
+                                groupedBefore ? "inbox-message-avatar--spacer" : ""
+                              }`}
+                            >
+                              {!groupedBefore &&
+                                (active.otherUserName || "?").charAt(0)}
+                            </span>
+                          )}
+                          <div
+                            className={`inbox-message-bubble ${
+                              mine
+                                ? "inbox-message-bubble--mine"
+                                : "inbox-message-bubble--other"
+                            } ${
+                              groupedBefore
+                                ? mine
+                                  ? "inbox-message-bubble--grouped-mine-before"
+                                  : "inbox-message-bubble--grouped-other-before"
+                                : ""
+                            } ${
+                              groupedAfter
+                                ? mine
+                                  ? "inbox-message-bubble--grouped-mine-after"
+                                  : "inbox-message-bubble--grouped-other-after"
+                                : ""
+                            }`}
+                          >
+                            {message.content.trim() && <p>{message.content}</p>}
+                            {!!message.attachments?.length && (
+                              <div
+                                className={`inbox-message-attachments ${
+                                  message.attachments.length === 1
+                                    ? "inbox-message-attachments--single"
+                                    : ""
+                                }`}
+                              >
+                                {message.attachments.map((attachment, attachmentIndex) => {
+                                  const alt = `Ảnh ${attachmentIndex + 1} trong tin nhắn`
+                                  return (
+                                    <ChatAttachmentTile
+                                      alt={alt}
+                                      attachment={attachment}
+                                      key={attachment.id}
+                                      onOpen={() =>
+                                        void openMessageImages(
+                                          message.attachments ?? [],
+                                          attachmentIndex,
+                                        )
+                                      }
+                                    />
+                                  )
+                                })}
+                              </div>
+                            )}
+                            <time
+                              className="inbox-message-time"
+                              dateTime={message.createdAt}
+                            >
+                              {time(message.createdAt)}
+                            </time>
+                          </div>
+                        </div>
+                      </div>
+                    )
+                  })
+                )}
                 <div ref={endRef} />
               </div>
-              <div className="p-4 border-t border-[#EBEBEB] flex gap-2">
+              {!isAtBottom && messages.length > 0 && (
+                <Button
+                  className="inbox-scroll-latest"
+                  onClick={scrollToLatest}
+                  type="button"
+                  variant="secondary"
+                >
+                  ↓ Cuộn xuống tin mới nhất
+                </Button>
+              )}
+              <form
+                className="inbox-composer"
+                onSubmit={(event) => {
+                  event.preventDefault()
+                  void sendMsg()
+                }}
+              >
+                {activeAttachments.length > 0 && (
+                  <div
+                    aria-label="Ảnh đính kèm"
+                    className="inbox-composer-attachments"
+                  >
+                    {activeAttachments.map((attachment, index) => (
+                      <div className="inbox-image-draft" key={attachment.localId}>
+                        <img alt={`Ảnh đính kèm ${index + 1}`} src={attachment.previewUrl} />
+                        <div className="inbox-image-draft-status">
+                          {attachment.status === "compressing" ? (
+                            <span role="status">Đang nén ảnh...</span>
+                          ) : attachment.status === "uploading" ? (
+                            <>
+                              <span role="status">Đang tải ảnh lên...</span>
+                              <progress
+                                aria-label={`Tiến trình tải ảnh ${index + 1}`}
+                                max={100}
+                                value={attachment.progress}
+                              />
+                            </>
+                          ) : attachment.status === "uploaded" ? (
+                            <span role="status">Ảnh đã sẵn sàng</span>
+                          ) : (
+                            <>
+                              <span role="alert">{attachment.error}</span>
+                              <Button
+                                onClick={() =>
+                                  void uploadDraft(
+                                    attachment.conversationId,
+                                    attachment.localId,
+                                    attachment.file,
+                                  )
+                                }
+                                type="button"
+                                variant="ghost"
+                              >
+                                Thử lại
+                              </Button>
+                            </>
+                          )}
+                        </div>
+                        <Button
+                          aria-label={`Xóa ảnh đính kèm ${index + 1}`}
+                          className="inbox-image-draft-remove"
+                          disabled={sendingWithAttachments}
+                          onClick={() => removeImageDraft(attachment)}
+                          type="button"
+                          variant="ghost"
+                        >
+                          ×
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
+                )}
                 <input
-                  value={input}
-                  onChange={(e) => setInput(e.target.value)}
-                  onKeyDown={(e) => e.key === "Enter" && sendMsg()}
-                  className="input flex-1 text-sm"
-                  placeholder="Nhập tin nhắn..."
+                  aria-hidden="true"
+                  accept="image/jpeg,image/png,image/webp"
+                  className="sr-only"
+                  multiple
+                  onChange={(event) => {
+                    if (event.target.files) addImageFiles(event.target.files)
+                    event.target.value = ""
+                  }}
+                  ref={fileInputRef}
+                  tabIndex={-1}
+                  type="file"
                 />
-                <button
-                  onClick={sendMsg}
-                  disabled={!input.trim()}
-                  className="btn-primary px-4 disabled:opacity-40"
+                <Button
+                  aria-label="Đính kèm ảnh"
+                  className="inbox-attach-button"
+                  disabled={activeAttachments.length >= 5 || sendingWithAttachments}
+                  onClick={() => fileInputRef.current?.click()}
+                  title="Ảnh JPG, PNG hoặc WEBP; tối đa 5 ảnh, 5MB mỗi ảnh"
+                  type="button"
+                  variant="secondary"
+                >
+                  ＋ Ảnh
+                </Button>
+                <Textarea
+                  aria-label="Nhập tin nhắn"
+                  className="inbox-composer-input"
+                  onChange={(event) => setInput(event.target.value)}
+                  onPaste={(event) => {
+                    const pastedImages = Array.from(event.clipboardData.items)
+                      .filter((item) => item.kind === "file" && item.type.startsWith("image/"))
+                      .map((item) => item.getAsFile())
+                      .filter((file): file is File => file !== null)
+                    if (pastedImages.length > 0) {
+                      event.preventDefault()
+                      addImageFiles(pastedImages)
+                    }
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" && !event.shiftKey) {
+                      event.preventDefault()
+                      void sendMsg()
+                    }
+                  }}
+                  placeholder="Nhập tin nhắn..."
+                  rows={Math.min(5, Math.max(1, input.split("\n").length))}
+                  value={input}
+                />
+                <Button
+                  className="inbox-send-button"
+                  disabled={
+                    (!input.trim() && activeAttachments.length === 0) ||
+                    sendingWithAttachments ||
+                    activeAttachments.some(
+                      (attachment) =>
+                        attachment.status !== "uploaded" || !attachment.serverId,
+                    )
+                  }
+                  type="submit"
                 >
                   Gửi
-                </button>
-              </div>
-            </div>
+                </Button>
+              </form>
+              <p className="inbox-composer-hint">
+                Enter để gửi · Shift + Enter để xuống dòng
+              </p>
+              {isOpeningLightbox && (
+                <p className="inbox-lightbox-loading" role="status">
+                  Đang mở ảnh...
+                </p>
+              )}
+            </section>
           ) : (
-            <div className="flex-1 flex items-center justify-center flex-col gap-3 text-[#737373]">
-              <div className="text-4xl">💬</div>
-              <p className="text-sm">Chọn một cuộc trò chuyện</p>
-            </div>
+            <EmptyState
+              className={`inbox-chat-empty inbox-mobile-chat-hidden`}
+              description="Chọn một cuộc trò chuyện ở danh sách để xem tin nhắn."
+              icon="💬"
+              title="Chọn một cuộc trò chuyện"
+            />
           )}
-        </div>
+        </Card>
+        {lightbox && (
+          <Lightbox
+            images={lightbox.images}
+            initialIndex={lightbox.initialIndex}
+            onClose={() => setLightbox(null)}
+            open
+          />
+        )}
       </div>
-    </div>
+    </main>
   )
 }
 
@@ -6453,7 +9049,7 @@ function InboxScreen({ user }: { user: User }) {
 // ═══════════════════════════════════════════════════════════════════════════════
 function Footer({ setScreen }: { setScreen: (s: Screen) => void }) {
   return (
-    <footer className="bg-[#092B32] text-[#DCE8E9] mt-16">
+    <footer className="bg-[#1D1B26] text-[#E9E3E0] mt-16">
       <div className="max-w-7xl mx-auto px-6 py-12">
         <div className="grid grid-cols-2 md:grid-cols-4 gap-8 mb-10">
           <div>
@@ -6540,7 +9136,7 @@ function Footer({ setScreen }: { setScreen: (s: Screen) => void }) {
 // ═══════════════════════════════════════════════════════════════════════════════
 function NotFoundScreen({ onHome }: { onHome: () => void }) {
   return (
-    <div className="min-h-screen bg-[#F5F5F5] flex items-center justify-center px-4">
+    <div className="min-h-screen bg-[#FFF8F4] flex items-center justify-center px-4">
       <div className="text-center max-w-md">
         <p className="font-mono text-8xl font-bold text-[#D4BFA8] mb-4">404</p>
         <h1 className="font-display text-3xl text-[#1A1A1A] mb-3">
@@ -6606,7 +9202,7 @@ function AdminDashboard({
     },
   ]
   return (
-    <div className="min-h-screen bg-[#F5F5F5]">
+    <div className="min-h-screen bg-[#FFF8F4]">
       <div className="max-w-7xl mx-auto px-6 py-10">
         <h1 className="font-display text-3xl text-[#1A1A1A] mb-7">
           Dashboard Admin
@@ -6765,7 +9361,7 @@ function AdminKYCScreen({
   const [rejectMode, setRejectMode] = useState(false)
   const pending = apps.filter((a) => a.status === "pending")
   return (
-    <div className="min-h-screen bg-[#F5F5F5]">
+    <div className="min-h-screen bg-[#FFF8F4]">
       <div className="max-w-5xl mx-auto px-6 py-10">
         <h1 className="font-display text-3xl text-[#1A1A1A] mb-7">
           Duyệt hồ sơ KYC ({pending.length} chờ)
@@ -6916,11 +9512,11 @@ function AdminUsersScreen({
     .filter(
       (u) =>
         !search ||
-        u.name.toLowerCase().includes(search.toLowerCase()) ||
-        u.email.includes(search),
+        foldVi(u.name).includes(foldVi(search)) ||
+        (u.email ?? "").includes(search),
     )
   return (
-    <div className="min-h-screen bg-[#F5F5F5]">
+    <div className="min-h-screen bg-[#FFF8F4]">
       <div className="max-w-5xl mx-auto px-6 py-10">
         <h1 className="font-display text-3xl text-[#1A1A1A] mb-7">
           Quản lý tài khoản ({filtered.length})
@@ -7056,7 +9652,7 @@ function AdminProductsScreen({
   const [rejectMode, setRejectMode] = useState(false)
   const pending = items.filter((i) => i.status === "pending_review")
   return (
-    <div className="min-h-screen bg-[#F5F5F5]">
+    <div className="min-h-screen bg-[#FFF8F4]">
       <div className="max-w-5xl mx-auto px-6 py-10">
         <h1 className="font-display text-3xl text-[#1A1A1A] mb-7">
           Duyệt sản phẩm mới ({pending.length} chờ)
@@ -7216,7 +9812,7 @@ function AdminTransactionsScreen({ rentals }: { rentals: Rental[] }) {
           ? rentals.filter((r) => r.status === "deposit_refunded")
           : rentals.filter((r) => r.status === "cancelled")
   return (
-    <div className="min-h-screen bg-[#F5F5F5]">
+    <div className="min-h-screen bg-[#FFF8F4]">
       <div className="max-w-6xl mx-auto px-6 py-10">
         <h1 className="font-display text-3xl text-[#1A1A1A] mb-7">
           Quản lý giao dịch & Luồng tiền
@@ -7310,6 +9906,7 @@ function AdminTransactionsScreen({ rentals }: { rentals: Rental[] }) {
                     </td>
                     <td className="px-4 py-3.5 text-sm max-w-[120px] truncate">
                       {r.itemTitle}
+                      <PickBadge name={r.variantName} qty={r.quantity} />
                     </td>
                     <td className="px-4 py-3.5 text-sm">{r.renterName}</td>
                     <td className="px-4 py-3.5 text-sm">{r.ownerName}</td>
@@ -7347,7 +9944,7 @@ function AdminDisputesScreen({
   const [renterPct, setRenterPct] = useState(50)
   const [resolution, setResolution] = useState("")
   return (
-    <div className="min-h-screen bg-[#F5F5F5]">
+    <div className="min-h-screen bg-[#FFF8F4]">
       <div className="max-w-5xl mx-auto px-6 py-10">
         <h1 className="font-display text-3xl text-[#1A1A1A] mb-7">
           Quản lý tranh chấp (
@@ -7519,7 +10116,7 @@ function AdminSettingsScreen({ onSave }: { onSave: (fee: number) => void }) {
     }, 600)
   }
   return (
-    <div className="min-h-screen bg-[#F5F5F5]">
+    <div className="min-h-screen bg-[#FFF8F4]">
       <div className="max-w-lg mx-auto px-6 py-10">
         <h1 className="font-display text-3xl text-[#1A1A1A] mb-7">
           Cài đặt hoa hồng & Phí
@@ -7713,6 +10310,38 @@ interface ChatMessage {
   role: "user" | "ai"
   text: string
   time: string
+  fallbackReason?: string
+  /** Ảnh người dùng gửi kèm (data URL, chỉ để hiển thị) */
+  imageUrl?: string
+  /** Sản phẩm AI gợi ý */
+  itemIds?: number[]
+}
+
+/** Thu nhỏ ảnh (cạnh dài tối đa 1280px, JPEG) trước khi gửi cho AI để tiết kiệm dung lượng. */
+function shrinkImage(file: File, maxSide = 1280): Promise<{ dataUrl: string; base64: string; mimeType: string }> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onerror = () => reject(new Error("Không đọc được ảnh"))
+    reader.onload = () => {
+      const img = new Image()
+      img.onerror = () => reject(new Error("Tệp không phải ảnh hợp lệ"))
+      img.onload = () => {
+        const scale = Math.min(1, maxSide / Math.max(img.width, img.height))
+        const canvas = document.createElement("canvas")
+        canvas.width = Math.round(img.width * scale)
+        canvas.height = Math.round(img.height * scale)
+        const ctx = canvas.getContext("2d")
+        if (!ctx) return reject(new Error("Trình duyệt không hỗ trợ xử lý ảnh"))
+        ctx.fillStyle = "#fff"
+        ctx.fillRect(0, 0, canvas.width, canvas.height)
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
+        const dataUrl = canvas.toDataURL("image/jpeg", 0.85)
+        resolve({ dataUrl, base64: dataUrl.split(",")[1] ?? "", mimeType: "image/jpeg" })
+      }
+      img.src = String(reader.result)
+    }
+    reader.readAsDataURL(file)
+  })
 }
 
 const AI_RESPONSES: Array<{ keywords: string[]; reply: string }> = [
@@ -7749,12 +10378,12 @@ const AI_RESPONSES: Array<{ keywords: string[]; reply: string }> = [
   {
     keywords: ["hủy", "cancel", "hoàn tiền", "refund"],
     reply:
-      "↩ Chính sách hủy tùy thuộc vào từng chủ sản phẩm. Nếu đơn chưa được chủ xác nhận, bạn có thể hủy miễn phí. Sau khi xác nhận, vui lòng nhắn tin thỏa thuận với chủ.",
+      "↩ Đơn chưa thanh toán được hủy miễn phí. Đơn đã thanh toán: hủy sớm hơn {LATE_H} giờ trước ngày nhận được hoàn toàn bộ, hủy sát hơn mất {LATE_PCT}% tiền thuê cho chủ đồ. Khi bấm Hủy, hệ thống sẽ báo trước số tiền được hoàn.",
   },
   {
     keywords: ["phí", "fee", "hoa hồng", "commission"],
     reply:
-      "💳 Phí dịch vụ nền tảng là 5% trên giá thuê. VD: thuê 1.000.000₫ → phí 50.000₫. Tiền cọc không bị tính phí dịch vụ.",
+      "💳 Phí dịch vụ nền tảng là {FEE_PCT} trên giá thuê. VD: thuê 1.000.000₫ → phí {FEE_1M}. Tiền cọc không bị tính phí dịch vụ.",
   },
   {
     keywords: ["kyc", "xác thực", "xác minh", "verify"],
@@ -7787,15 +10416,43 @@ function getFallbackReply(): string {
   return fallbacks[Math.floor(Math.random() * fallbacks.length)]
 }
 
-function getAIReply(input: string): string {
+// Backend tra ve thong bao co chu "quá tải" khi Gemini bi 503/429
+function isAiBusy(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : ""
+  return /503|429|high demand|overloaded|UNAVAILABLE|RESOURCE_EXHAUSTED|quá tải/i.test(msg)
+}
+
+// Chi hien chi tiet loi ky thuat khi chay o may dev
+const SHOW_AI_ERROR_DETAIL =
+  typeof window !== "undefined" &&
+  ["localhost", "127.0.0.1"].includes(window.location.hostname)
+
+function getAIReply(input: string, busy = false): string {
   const lower = input.toLowerCase()
   const match = AI_RESPONSES.find((r) =>
     r.keywords.some((k) => lower.includes(k)),
   )
-  return match?.reply ?? getFallbackReply()
+  if (match)
+    return match.reply
+      .replace("{FEE_PCT}", feePct(currentFeeRate()))
+      .replace("{FEE_1M}", fmt(Math.round(1_000_000 * currentFeeRate())))
+      .replace("{LATE_H}", String(settingNum(publicSettingsCache, "late_cancel_hours")))
+      .replace("{LATE_PCT}", String(settingNum(publicSettingsCache, "late_cancel_fee_pct", 0, 100)))
+  if (busy) {
+    return "⏳ Trợ lý AI đang bận vì có nhiều người dùng cùng lúc. Bạn thử lại sau ít phút nhé, hoặc hỏi nhanh về: đặt cọc, escrow, cách thuê, phí dịch vụ, KYC."
+  }
+  return getFallbackReply()
 }
 
-function AIChatWidget({ user }: { user: User | null }) {
+function AIChatWidget({
+  user,
+  items = [],
+  onSelectItem,
+}: {
+  user: User | null
+  items?: Item[]
+  onSelectItem?: (item: Item) => void
+}) {
   const [open, setOpen] = useState(false)
   const [messages, setMessages] = useState<ChatMessage[]>([
     {
@@ -7806,6 +10463,28 @@ function AIChatWidget({ user }: { user: User | null }) {
   ])
   const [input, setInput] = useState("")
   const [typing, setTyping] = useState(false)
+  const [pendingImage, setPendingImage] = useState<{ dataUrl: string; base64: string; mimeType: string } | null>(null)
+  const [imageError, setImageError] = useState("")
+  const fileRef = useRef<HTMLInputElement>(null)
+
+  async function pickImage(file?: File) {
+    setImageError("")
+    if (!file) return
+    if (!file.type.startsWith("image/")) {
+      setImageError("Vui lòng chọn tệp ảnh")
+      return
+    }
+    if (file.size > 15 * 1024 * 1024) {
+      setImageError("Ảnh quá lớn (tối đa 15 MB)")
+      return
+    }
+    try {
+      setPendingImage(await shrinkImage(file))
+      inputRef.current?.focus()
+    } catch (e) {
+      setImageError(e instanceof Error ? e.message : "Không xử lý được ảnh")
+    }
+  }
   const bottomRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
 
@@ -7816,18 +10495,20 @@ function AIChatWidget({ user }: { user: User | null }) {
     }
   }, [open, messages])
 
-  async function send() {
-    const text = input.trim()
-    if (!text) return
+  async function send(message = input) {
+    const image = pendingImage
+    const text = message.trim() || (image ? "Bạn xem giúp ảnh này và gợi ý món tương tự đang cho thuê nhé." : "")
+    if (!text || typing) return
     const hhmm = () =>
       new Date().toLocaleTimeString("vi-VN", {
         hour: "2-digit",
         minute: "2-digit",
       })
-    setMessages((m) => [...m, { role: "user", text, time: hhmm() }])
+    setMessages((m) => [...m, { role: "user", text, time: hhmm(), imageUrl: image?.dataUrl }])
     setInput("")
+    setPendingImage(null)
     setTyping(true)
-    let reply: string
+    let response: ChatMessage
     try {
       const history = messages
         .slice(1)
@@ -7836,11 +10517,38 @@ function AIChatWidget({ user }: { user: User | null }) {
           role: m.role === "ai" ? "assistant" as const : "user" as const,
           content: m.text,
         }))
-      reply = (await api.ai.chat(text, history)).reply
-    } catch {
-      reply = getAIReply(text)
+      const result = await api.ai.chat(
+        text,
+        history,
+        image ? { base64: image.base64, mimeType: image.mimeType } : undefined,
+      )
+      if (!result.reply?.trim()) {
+        throw new Error("Backend trả về câu trả lời trống.")
+      }
+      response = { role: "ai", text: result.reply.trim(), time: hhmm(), itemIds: result.itemIds ?? [] }
+    } catch (error) {
+      // Không giấu lỗi nữa: luôn cho người dùng biết vì sao AI chưa trả lời được.
+      // Thông báo từ backend đã được viết sẵn cho người dùng (không lộ thông tin nội bộ).
+      const status = error instanceof ApiError ? error.status : -1
+      const busy = isAiBusy(error)
+      const reason = busy
+        ? "Trợ lý AI đang quá tải"
+        : status === 0
+          ? "Không kết nối được máy chủ"
+          : status === 401
+            ? "Bạn cần đăng nhập lại để dùng trợ lý AI"
+            : error instanceof Error && error.message
+              ? error.message.replace(/[.\s]+$/, "")
+              : "Lỗi không xác định"
+      const offline = getAIReply(text, busy)
+      response = {
+        role: "ai",
+        text: `⚠️ ${reason}.\n\nTrong lúc chờ, đây là gợi ý nhanh: ${offline}`,
+        time: hhmm(),
+        fallbackReason: SHOW_AI_ERROR_DETAIL && error instanceof Error ? error.message : undefined,
+      }
     }
-    setMessages((m) => [...m, { role: "ai", text: reply, time: hhmm() }])
+    setMessages((m) => [...m, response])
     setTyping(false)
   }
 
@@ -7870,19 +10578,19 @@ function AIChatWidget({ user }: { user: User | null }) {
       {/* Chat panel */}
       {open && (
         <div
-          className="fixed bottom-24 right-4 z-50 w-[360px] max-w-[calc(100vw-32px)] bg-white rounded-2xl shadow-2xl border border-[#DCE8E9] flex flex-col overflow-hidden"
+          className="fixed bottom-24 right-4 z-50 w-[360px] max-w-[calc(100vw-32px)] bg-white rounded-2xl shadow-2xl border border-[#F1E4DC] flex flex-col overflow-hidden"
           style={{ height: 440 }}
         >
           {/* Header */}
-          <div className="bg-[#092B32] px-5 py-3.5 flex items-center gap-3">
-            <div className="w-8 h-8 rounded-xl bg-[#FF5428] flex items-center justify-center text-white text-sm font-bold flex-shrink-0">
+          <div className="bg-gradient-to-r from-[#FF7A45] to-[#FF5428] px-5 py-3.5 flex items-center gap-3">
+            <div className="w-8 h-8 rounded-xl bg-white/20 flex items-center justify-center text-white text-sm font-bold flex-shrink-0">
               ✦
             </div>
             <div>
               <p className="text-white text-sm font-semibold leading-none">
                 Trợ lý Mượn AI
               </p>
-              <p className="text-[#B5DEDC] text-[10px] mt-0.5 font-mono">
+              <p className="text-white/80 text-[10px] mt-0.5 font-mono">
                 HỎI ĐÁP THUÊ ĐỒ
               </p>
             </div>
@@ -7894,7 +10602,7 @@ function AIChatWidget({ user }: { user: User | null }) {
             </button>
           </div>
           {/* Messages */}
-          <div className="flex-1 overflow-y-auto px-4 py-4 space-y-3 bg-[#F3F9FA]">
+          <div className="flex-1 overflow-y-auto px-4 py-4 space-y-3 bg-[#FFF8F4]">
             {messages.map((m, i) => (
               <div
                 key={i}
@@ -7913,13 +10621,53 @@ function AIChatWidget({ user }: { user: User | null }) {
                   </div>
                 )}
                 <div
-                  className={`max-w-[80%] px-4 py-2.5 rounded-2xl text-sm leading-relaxed ${
+                  className={`max-w-[80%] whitespace-pre-line px-4 py-2.5 rounded-2xl text-sm leading-relaxed ${
                     m.role === "ai"
                       ? "bg-white text-[#071C24] rounded-tl-sm border border-[#DCE8E9]"
                       : "bg-[#FF5428] text-white rounded-tr-sm"
                   }`}
                 >
+                  {m.imageUrl && (
+                    <img
+                      src={m.imageUrl}
+                      alt="Ảnh bạn gửi"
+                      className="mb-2 max-h-48 w-full rounded-xl object-cover bg-white/20"
+                    />
+                  )}
                   {m.text}
+                  {m.role === "ai" && !!m.itemIds?.length && (
+                    <div className="mt-2.5 grid grid-cols-2 gap-2 whitespace-normal">
+                      {m.itemIds
+                        .map((id) => items.find((it) => it.id === id))
+                        .filter((it): it is Item => !!it)
+                        .map((it) => (
+                          <button
+                            key={it.id}
+                            type="button"
+                            onClick={() => {
+                              onSelectItem?.(it)
+                              setOpen(false)
+                            }}
+                            className="overflow-hidden rounded-xl border border-[#F1E4DC] bg-[#FFFAF7] text-left transition hover:border-[#FFB59C] hover:shadow-md"
+                          >
+                            <img src={it.images[0]} alt={it.title} className="h-20 w-full object-cover bg-[#F6EEE9]" />
+                            <span className="block px-2 pt-1.5 text-[12px] font-semibold leading-tight text-[#1D1B26] line-clamp-2">
+                              {it.title}
+                            </span>
+                            <span className="block px-2 pb-2 pt-0.5 text-[12px] font-bold text-[#FF5428]">
+                              {fmt(it.dailyPrice)}
+                              <span className="font-normal text-[#8A8693]">/ngày</span>
+                            </span>
+                          </button>
+                        ))}
+                    </div>
+                  )}
+                  {m.fallbackReason && (
+                    <p className="mt-2 border-t border-[#F2C6BC] pt-2 text-xs text-[#A33B24]">
+                      Phản hồi dự phòng — chưa nhận được câu trả lời từ AI.
+                      Chi tiết: {m.fallbackReason}
+                    </p>
+                  )}
                   <p
                     className={`text-[9px] mt-1 font-mono ${
                       m.role === "ai" ? "text-[#737373]" : "text-white/60"
@@ -7954,10 +10702,8 @@ function AIChatWidget({ user }: { user: User | null }) {
               {QUICK.map((q) => (
                 <button
                   key={q}
-                  onClick={() => {
-                    setInput(q)
-                    setTimeout(() => send(), 50)
-                  }}
+                  onClick={() => void send(q)}
+                  disabled={typing}
                   className="text-[10px] px-2.5 py-1 rounded-full border border-[#E2E2E2] text-[#4A4A4A] hover:border-[#FF5428] hover:text-[#FF5428] transition-colors whitespace-nowrap"
                 >
                   {q}
@@ -7965,19 +10711,62 @@ function AIChatWidget({ user }: { user: User | null }) {
               ))}
             </div>
           )}
+          {/* Ảnh đang chờ gửi */}
+          {(pendingImage || imageError) && (
+            <div className="px-3 pt-2.5 bg-white border-t border-[#EBEBEB]">
+              {pendingImage && (
+                <div className="relative inline-block">
+                  <img src={pendingImage.dataUrl} alt="Ảnh sẽ gửi" className="h-16 w-16 rounded-xl object-cover border border-[#F1E4DC]" />
+                  <button
+                    type="button"
+                    onClick={() => setPendingImage(null)}
+                    aria-label="Bỏ ảnh"
+                    className="absolute -right-2 -top-2 flex h-6 w-6 items-center justify-center rounded-full bg-[#1D1B26] text-[11px] text-white"
+                  >
+                    ✕
+                  </button>
+                </div>
+              )}
+              {imageError && <p className="text-xs text-red-600">{imageError}</p>}
+            </div>
+          )}
           {/* Input */}
           <div className="px-3 py-3 border-t border-[#EBEBEB] bg-white flex gap-2">
+            <input
+              ref={fileRef}
+              type="file"
+              accept="image/*"
+              className="hidden"
+              onChange={(e) => {
+                void pickImage(e.target.files?.[0])
+                e.target.value = ""
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => fileRef.current?.click()}
+              disabled={typing}
+              title="Gửi ảnh cho AI"
+              aria-label="Gửi ảnh cho AI"
+              className="w-9 h-9 rounded-xl border border-[#F1E4DC] text-[#55525F] flex items-center justify-center hover:text-[#FF5428] hover:border-[#FFC3AD] disabled:opacity-40 transition-colors shrink-0"
+            >
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <rect x="3" y="5" width="18" height="15" rx="2" />
+                <circle cx="9" cy="11" r="2" />
+                <path d="m21 17-5-5-8 8" />
+              </svg>
+            </button>
             <input
               ref={inputRef}
               value={input}
               onChange={(e) => setInput(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && send()}
-              placeholder="Nhập câu hỏi..."
-              className="flex-1 text-sm px-3 py-2 rounded-xl border border-[#E2E2E2] outline-none focus:border-[#FF5428] transition-colors"
+              onKeyDown={(e) => e.key === "Enter" && void send()}
+              placeholder={pendingImage ? "Hỏi về ảnh này (tùy chọn)..." : "Hỏi hoặc gửi ảnh món cần thuê..."}
+              className="flex-1 min-w-0 text-sm px-3 py-2 rounded-xl border border-[#E2E2E2] outline-none focus:border-[#FF5428] transition-colors"
             />
             <button
-              onClick={send}
-              disabled={!input.trim()}
+              onClick={() => void send()}
+              disabled={typing || (!input.trim() && !pendingImage)}
               className="w-9 h-9 rounded-xl bg-[#FF5428] text-white flex items-center justify-center disabled:opacity-40 hover:bg-[#E8451D] transition-colors text-sm shrink-0"
             >
               →
@@ -8010,118 +10799,599 @@ const GLOBAL_CSS = `
 // ═══════════════════════════════════════════════════════════════════════════════
 // BECOME OWNER MODAL — shown when user clicks "Cho thuê đồ của bạn"
 // ═══════════════════════════════════════════════════════════════════════════════
-function BecomeOwnerModal({
-  open,
-  onClose,
-  onSubmit,
-}: {
-  open: boolean
-  onClose: () => void
-  onSubmit: (profile: OwnerProfile) => void
-}) {
-  const [shopName, setShopName] = useState("")
-  const [pickupAddress, setPickupAddress] = useState("")
-  const [bankAccount, setBankAccount] = useState("")
-  const [loading, setLoading] = useState(false)
-  const [error, setError] = useState("")
+// ═══════════════════════════════════════════════════════════════════════════════
+// ĐĂNG KÝ NGƯỜI CHO THUÊ — 3 BƯỚC (học theo Kênh Người Bán Shopee)
+//  1. Gian hàng  2. Nhận tiền  3. Xác minh danh tính (KYC)  → Hoàn tất
+// Mỗi bước lưu ngay lên máy chủ: bấm "Để sau" không mất dữ liệu.
+// ═══════════════════════════════════════════════════════════════════════════════
+/** Mã BIN theo NAPAS (dùng để tạo mã VietQR). Ngân hàng phổ biến xếp trước. */
+const BANKS: { bin: string; short: string; name: string }[] = [
+  { bin: "970436", short: "Vietcombank", name: "Ngoại thương Việt Nam" },
+  { bin: "970422", short: "MB Bank", name: "Quân đội" },
+  { bin: "970407", short: "Techcombank", name: "Kỹ thương Việt Nam" },
+  { bin: "970418", short: "BIDV", name: "Đầu tư và Phát triển" },
+  { bin: "970415", short: "VietinBank", name: "Công thương Việt Nam" },
+  { bin: "970405", short: "Agribank", name: "Nông nghiệp và PTNT" },
+  { bin: "970416", short: "ACB", name: "Á Châu" },
+  { bin: "970423", short: "TPBank", name: "Tiên Phong" },
+  { bin: "970432", short: "VPBank", name: "Việt Nam Thịnh Vượng" },
+  { bin: "970403", short: "Sacombank", name: "Sài Gòn Thương Tín" },
+  { bin: "970437", short: "HDBank", name: "Phát triển TP.HCM" },
+  { bin: "970441", short: "VIB", name: "Quốc tế" },
+  { bin: "970443", short: "SHB", name: "Sài Gòn – Hà Nội" },
+  { bin: "970448", short: "OCB", name: "Phương Đông" },
+  { bin: "970426", short: "MSB", name: "Hàng Hải" },
+  { bin: "970440", short: "SeABank", name: "Đông Nam Á" },
+  { bin: "970431", short: "Eximbank", name: "Xuất nhập khẩu" },
+  { bin: "970449", short: "LPBank", name: "Lộc Phát Việt Nam" },
+  { bin: "970428", short: "Nam A Bank", name: "Nam Á" },
+  { bin: "970409", short: "Bac A Bank", name: "Bắc Á" },
+  { bin: "970425", short: "ABBANK", name: "An Bình" },
+  { bin: "970419", short: "NCB", name: "Quốc Dân" },
+  { bin: "970412", short: "PVcomBank", name: "Đại chúng Việt Nam" },
+  { bin: "970438", short: "BaoViet Bank", name: "Bảo Việt" },
+  { bin: "970452", short: "KienlongBank", name: "Kiên Long" },
+  { bin: "970427", short: "VietABank", name: "Việt Á" },
+  { bin: "970454", short: "BVBank", name: "Bản Việt" },
+  { bin: "970433", short: "VietBank", name: "Việt Nam Thương Tín" },
+  { bin: "970400", short: "Saigonbank", name: "Sài Gòn Công Thương" },
+  { bin: "970424", short: "Shinhan Bank", name: "Shinhan Việt Nam" },
+  { bin: "546034", short: "CAKE", name: "CAKE by VPBank" },
+  { bin: "546035", short: "Ubank", name: "Ubank by VPBank" },
+  { bin: "963388", short: "Timo", name: "Timo by Bản Việt" },
+]
 
-  function handleSubmit(e: React.FormEvent) {
-    e.preventDefault()
-    if (!shopName || !pickupAddress || !bankAccount) {
-      setError("Vui lòng điền đầy đủ thông tin.")
-      return
-    }
-    setLoading(true)
-    setTimeout(() => {
-      onSubmit({
-        userId: 0,
-        shopName,
-        pickupAddress,
-        bankAccount,
-        verifiedAt: "",
-      })
-      setLoading(false)
-    }, 700)
-  }
+/** "Nguyễn Thu Hiền" → "NGUYEN THU HIEN" (dạng tên in trên tài khoản ngân hàng) */
+function toBankName(s: string) {
+  return s
+    .replace(/đ/g, "d")
+    .replace(/Đ/g, "D")
+    .normalize("NFD")
+    .replace(/\p{M}+/gu, "")
+    .toUpperCase()
+    .replace(/[^A-Z ]/g, " ")
+    .replace(/\s+/g, " ")
+    .trimStart()
+}
 
-  if (!open) return null
+type OnboardStep = 1 | 2 | 3 | 4
+
+function onboardingStepFor(profile: OwnerProfile | null, kyc: string): OnboardStep {
+  const s = profile?.onboardingStep ?? 0
+  if (s < 1) return 1
+  if (s < 2) return 2
+  if (kyc === "none" || kyc === "rejected" || !kyc) return 3
+  return 4
+}
+
+/** Số bước đã xong (0–3) để hiện thanh tiến độ */
+function onboardingDone(profile: OwnerProfile | null, kyc: string) {
+  const s = profile?.onboardingStep ?? 0
+  return (s >= 1 ? 1 : 0) + (s >= 2 ? 1 : 0) + (kyc === "pending" || kyc === "verified" ? 1 : 0)
+}
+
+function OnboardStepper({ step }: { step: OnboardStep }) {
+  const labels = ["Gian hàng", "Nhận tiền", "Xác minh"]
   return (
-    <Modal open={open} onClose={onClose}>
-      <div className="p-7">
-        <div className="text-center mb-6">
-          <div className="w-14 h-14 rounded-full bg-[#FF5428]/10 flex items-center justify-center text-2xl mx-auto mb-3">
-            🏪
-          </div>
-          <h2 className="font-display text-2xl text-[#1A1A1A]">
-            Trở thành Người cho thuê
-          </h2>
-          <p className="text-sm text-[#737373] mt-1">
-            Điền thông tin gian hàng để bắt đầu kiếm thu nhập từ đồ dùng của
-            bạn.
-          </p>
-        </div>
-
-        <form onSubmit={handleSubmit} className="flex flex-col gap-4">
-          <Field
-            label="TÊN GIAN HÀNG *"
-            value={shopName}
-            onChange={setShopName}
-            placeholder="Ví dụ: Studio Ngọc Ánh"
-          />
-          <Field
-            label="ĐỊA CHỈ NHẬN / GIAO ĐỒ *"
-            value={pickupAddress}
-            onChange={setPickupAddress}
-            placeholder="Số nhà, đường, quận/huyện, tỉnh/TP"
-          />
-          <div>
-            <label className="text-xs font-mono text-[#737373] block mb-1.5">
-              TÀI KHOẢN NGÂN HÀNG ĐỂ NHẬN TIỀN *
-            </label>
-            <input
-              value={bankAccount}
-              onChange={(e) => setBankAccount(e.target.value)}
-              placeholder="Ví dụ: Vietcombank — 1234567890 — Nguyễn Văn A"
-              className="input w-full"
-            />
-            <p className="text-xs text-[#737373] mt-1">
-              Dùng để giải ngân sau mỗi đơn hoàn thành.
-            </p>
-          </div>
-
-          <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-xs text-amber-800">
-            <p className="font-semibold mb-1">📋 Sau khi đăng ký</p>
-            <p>
-              Bạn cần hoàn thành xác thực KYC (CCCD + selfie) để được đăng sản
-              phẩm. Admin sẽ duyệt trong 1–2 ngày làm việc.
-            </p>
-          </div>
-
-          {error && <p className="text-red-600 text-xs">{error}</p>}
-
-          <div className="flex gap-3 pt-1">
-            <button
-              type="submit"
-              disabled={loading}
-              className="btn-primary flex-1 flex items-center justify-center gap-2"
+    <ol className="flex items-center gap-2" aria-label="Tiến độ đăng ký">
+      {labels.map((label, i) => {
+        const n = (i + 1) as OnboardStep
+        const done = step > n
+        const current = step === n
+        return (
+          <li key={label} className="flex flex-1 items-center gap-2 last:flex-none">
+            <span
+              className={`flex h-7 w-7 flex-none items-center justify-center rounded-full text-xs font-bold ${
+                done ? "bg-emerald-500 text-white" : current ? "bg-[#FF5428] text-white" : "border border-[#E6DCD6] text-[#8A8693]"
+              }`}
+              aria-current={current ? "step" : undefined}
             >
-              {loading && <Spinner />} Bắt đầu cho thuê
-            </button>
-            <button
-              type="button"
-              onClick={onClose}
-              className="btn-outline flex-1"
-            >
-              Để sau
-            </button>
-          </div>
-        </form>
-      </div>
-    </Modal>
+              {done ? "✓" : n}
+            </span>
+            <span className={`text-xs whitespace-nowrap ${current ? "font-semibold text-[#1D1B26]" : "text-[#8A8693]"} ${current ? "" : "hidden sm:inline"}`}>
+              {label}
+            </span>
+            {i < labels.length - 1 && <span className={`h-px flex-1 ${done ? "bg-emerald-400" : "bg-[#EDE3DD]"}`} />}
+          </li>
+        )
+      })}
+    </ol>
   )
 }
 
-// ─── PUBLIC APP (renter/owner) ────────────────────────────────────────────────
+function OwnerOnboardingWizard({
+  open,
+  user,
+  profile,
+  startStep,
+  bankOnly,
+  onClose,
+  onSaved,
+  onKycSent,
+  onDone,
+}: {
+  open: boolean
+  user: User
+  profile: OwnerProfile | null
+  startStep?: OnboardStep
+  /** Chỉ mở để đổi tài khoản nhận tiền (từ trang Tài khoản) */
+  bankOnly?: boolean
+  onClose: () => void
+  onSaved: (p: OwnerProfile) => void
+  onKycSent: () => void
+  onDone: (go: "add" | "products") => void
+}) {
+  const [step, setStep] = useState<OnboardStep>(1)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState("")
+
+  // Bước 1
+  const [shopName, setShopName] = useState("")
+  const [city, setCity] = useState("")
+  const [district, setDistrict] = useState("")
+  const [address, setAddress] = useState("")
+  const [pickup, setPickup] = useState(true)
+  const [ship, setShip] = useState(false)
+  // Bước 2
+  const [bankBin, setBankBin] = useState("")
+  const [accountNo, setAccountNo] = useState("")
+  const [accountName, setAccountName] = useState("")
+  const [otp, setOtp] = useState("")
+  const [otpSentAt, setOtpSentAt] = useState(0)
+  const [now, setNow] = useState(Date.now())
+  // Bước 3
+  const [kycImages, setKycImages] = useState({ front: "", back: "", selfie: "" })
+  const [kycUploading, setKycUploading] = useState<string | null>(null)
+
+  const hasBank = Boolean(profile?.hasBank)
+  const editingBank = hasBank && (bankBin !== "" || accountNo !== "" || accountName !== "")
+
+  // Mỗi lần mở: điền sẵn từ hồ sơ đã lưu và nhảy tới bước còn dở
+  useEffect(() => {
+    if (!open) return
+    setError("")
+    setStep(startStep ?? onboardingStepFor(profile, user.kycStatus))
+    setShopName(profile?.shopName || user.name || "")
+    setCity(profile?.city || user.city || "")
+    setDistrict(profile?.district || "")
+    setAddress(profile?.addressDetail || "")
+    setPickup(profile?.deliveryPickup ?? true)
+    setShip(profile?.deliveryShip ?? false)
+    setBankBin(hasBank ? "" : profile?.bankBin || "")
+    setAccountNo("")
+    setAccountName(hasBank ? "" : toBankName(user.name || ""))
+    setOtp("")
+    setKycImages({ front: "", back: "", selfie: "" })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open])
+
+  // Đếm ngược "Gửi lại mã"
+  useEffect(() => {
+    if (!otpSentAt) return
+    const t = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(t)
+  }, [otpSentAt])
+  const otpWait = otpSentAt ? Math.max(0, 60 - Math.floor((now - otpSentAt) / 1000)) : 0
+
+  useEffect(() => {
+    document.body.style.overflow = open ? "hidden" : ""
+    return () => {
+      document.body.style.overflow = ""
+    }
+  }, [open])
+
+  if (!open) return null
+
+  const bank = BANKS.find((b) => b.bin === bankBin)
+  const nameMismatch =
+    accountName.trim().length > 3 && toBankName(user.name || "").trim() !== accountName.trim()
+
+  async function run(fn: () => Promise<void>) {
+    setError("")
+    setBusy(true)
+    try {
+      await fn()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Có lỗi xảy ra, vui lòng thử lại")
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  function saveShop() {
+    if (shopName.trim().length < 2) return setError("Tên gian hàng cần ít nhất 2 ký tự")
+    if (!city) return setError("Vui lòng chọn thành phố")
+    if (!district.trim()) return setError("Vui lòng nhập quận/huyện")
+    if (address.trim().length < 5) return setError("Vui lòng nhập số nhà, tên đường")
+    if (!pickup && !ship) return setError("Chọn ít nhất một hình thức giao nhận")
+    void run(async () => {
+      const p = await api.ownerProfile.saveShop({
+        shopName: shopName.trim(),
+        city,
+        district: district.trim(),
+        addressDetail: address.trim(),
+        deliveryPickup: pickup,
+        deliveryShip: ship,
+      })
+      onSaved(p)
+      setStep(2)
+    })
+  }
+
+  function sendOtp() {
+    void run(async () => {
+      await api.ownerProfile.sendBankOtp()
+      setOtpSentAt(Date.now())
+      setNow(Date.now())
+    })
+  }
+
+  function saveBank() {
+    // Đã có tài khoản và không sửa gì → giữ nguyên, sang bước sau
+    if (hasBank && !editingBank) {
+      if (bankOnly) return onClose()
+      return setStep(3)
+    }
+    if (!bank) return setError("Vui lòng chọn ngân hàng")
+    if (!/^\d{6,19}$/.test(accountNo)) return setError("Số tài khoản chỉ gồm chữ số, dài 6–19 số")
+    if (accountName.trim().split(" ").length < 2) return setError("Ghi đầy đủ họ tên chủ tài khoản, ví dụ NGUYEN THU HIEN")
+    if (hasBank && !/^\d{6}$/.test(otp)) return setError("Nhập mã OTP 6 số đã gửi về email để đổi tài khoản")
+    void run(async () => {
+      const p = await api.ownerProfile.saveBank({
+        bankBin: bank.bin,
+        bankName: bank.short,
+        accountNo,
+        accountName: accountName.trim(),
+        otp: hasBank ? otp : undefined,
+      })
+      onSaved(p)
+      if (bankOnly) onClose()
+      else setStep(3)
+    })
+  }
+
+  async function uploadKyc(key: keyof typeof kycImages, file?: File) {
+    if (!file) return
+    if (!file.type.startsWith("image/")) return setError("Vui lòng chọn tệp hình ảnh")
+    if (file.size > 5 * 1024 * 1024) return setError("Ảnh không được vượt quá 5 MB")
+    setError("")
+    setKycUploading(key)
+    try {
+      const url = await api.upload(file)
+      setKycImages((c) => ({ ...c, [key]: url }))
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Không tải được ảnh")
+    } finally {
+      setKycUploading(null)
+    }
+  }
+
+  function submitKyc() {
+    if (!kycImages.front || !kycImages.back || !kycImages.selfie) return setError("Cần đủ 3 ảnh: mặt trước, mặt sau CCCD và ảnh chân dung")
+    void run(async () => {
+      await api.kyc.submit({ idFrontUrl: kycImages.front, idBackUrl: kycImages.back, selfieUrl: kycImages.selfie })
+      onKycSent()
+      setStep(4)
+    })
+  }
+
+  const kyc = user.kycStatus
+  const title = bankOnly
+    ? "Tài khoản nhận tiền"
+    : step === 1
+      ? "Thông tin gian hàng"
+      : step === 2
+        ? "Tài khoản nhận tiền"
+        : step === 3
+          ? "Xác minh danh tính"
+          : "Gian hàng đã sẵn sàng"
+
+  // Nút chính ở chân khung (ghim cuối màn hình trên điện thoại)
+  const primary =
+    step === 1
+      ? { label: "Tiếp tục", onClick: saveShop }
+      : step === 2
+        ? { label: bankOnly ? "Lưu tài khoản" : hasBank && !editingBank ? "Giữ nguyên, tiếp tục" : "Tiếp tục: Xác minh", onClick: saveBank }
+        : step === 3
+          ? kyc === "pending" || kyc === "verified"
+            ? { label: "Tiếp tục", onClick: () => setStep(4) }
+            : { label: "Gửi xác minh", onClick: submitKyc }
+          : { label: "Đăng sản phẩm đầu tiên", onClick: () => onDone("add") }
+
+  const chip = (active: boolean) =>
+    `rounded-full border px-3.5 py-2 text-sm transition ${
+      active ? "border-[#FF5428] bg-[#FFF1EB] font-semibold text-[#C2410C]" : "border-[#E6DCD6] bg-white text-[#55525F]"
+    }`
+  const inputCls = "input w-full"
+  const labelCls = "mb-1.5 block text-xs font-semibold text-[#55525F]"
+
+  return (
+    <div
+      className="fixed inset-0 z-[80] flex items-stretch justify-center bg-[#1D1B26]/45 sm:items-center sm:p-6"
+      role="dialog"
+      aria-modal="true"
+      aria-label={title}
+    >
+      <div className="flex h-full w-full flex-col bg-white sm:h-auto sm:max-h-[92vh] sm:max-w-[560px] sm:rounded-3xl sm:shadow-2xl">
+        {/* Đầu khung */}
+        <div className="flex-none border-b border-[#F1E4DC] px-5 pb-4 pt-5 sm:px-7">
+          <div className="mb-4 flex items-center justify-between gap-3">
+            <p className="text-xs font-semibold uppercase tracking-wide text-[#FF5428]">
+              {bankOnly ? "Cài đặt nhận tiền" : "Trở thành người cho thuê"}
+            </p>
+            <button type="button" onClick={onClose} aria-label="Đóng" className="rounded-full p-1.5 text-[#8A8693] hover:bg-[#F6EEE9]">
+              ✕
+            </button>
+          </div>
+          {!bankOnly && <OnboardStepper step={step} />}
+          <h2 className="mt-4 text-xl font-bold text-[#1D1B26]">{title}</h2>
+        </div>
+
+        {/* Nội dung */}
+        <div className="flex-1 overflow-y-auto px-5 py-5 sm:px-7">
+          {step === 1 && (
+            <div className="grid gap-4">
+              <div>
+                <label className={labelCls} htmlFor="ob-shop">Tên gian hàng</label>
+                <input id="ob-shop" className={inputCls} value={shopName} maxLength={60} onChange={(e) => setShopName(e.target.value)} placeholder="Studio Thu Hiền" />
+                <p className="mt-1 text-xs text-[#8A8693]">Người thuê sẽ thấy tên này trên sản phẩm của bạn.</p>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className={labelCls} htmlFor="ob-city">Thành phố</label>
+                  <select id="ob-city" className={inputCls} value={city} onChange={(e) => setCity(e.target.value)}>
+                    <option value="">Chọn thành phố</option>
+                    {CITIES.map((c) => (
+                      <option key={c} value={c}>{c}</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className={labelCls} htmlFor="ob-district">Quận/huyện</label>
+                  <input id="ob-district" className={inputCls} value={district} onChange={(e) => setDistrict(e.target.value)} placeholder="Hà Đông" />
+                </div>
+              </div>
+              <div>
+                <label className={labelCls} htmlFor="ob-addr">Địa chỉ nhận/giao đồ</label>
+                <input id="ob-addr" className={inputCls} value={address} onChange={(e) => setAddress(e.target.value)} placeholder="Số 12, ngõ 5, đường Quang Trung" />
+                <p className="mt-1 text-xs text-[#8A8693]">Chỉ gửi cho người thuê sau khi đơn được thanh toán.</p>
+              </div>
+              <div>
+                <span className={labelCls}>Hình thức giao nhận</span>
+                <div className="flex flex-wrap gap-2">
+                  <button type="button" aria-pressed={pickup} className={chip(pickup)} onClick={() => setPickup((v) => !v)}>
+                    {pickup ? "✓ " : ""}Khách đến lấy
+                  </button>
+                  <button type="button" aria-pressed={ship} className={chip(ship)} onClick={() => setShip((v) => !v)}>
+                    {ship ? "✓ " : ""}Giao tận nơi
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {step === 2 && (
+            <div className="grid gap-4">
+              {hasBank && (
+                <div className="rounded-2xl border border-[#F1E4DC] bg-[#FFFAF7] p-4 text-sm">
+                  <p className="text-xs text-[#8A8693]">Đang nhận tiền vào</p>
+                  <p className="mt-0.5 font-semibold text-[#1D1B26]">
+                    {profile?.bankName} · {profile?.bankAccountNoMasked}
+                  </p>
+                  <p className="text-[#55525F]">{profile?.bankAccountName}</p>
+                  {!editingBank && <p className="mt-2 text-xs text-[#8A8693]">Muốn đổi tài khoản? Điền thông tin mới bên dưới, cần mã OTP gửi về {user.email}.</p>}
+                </div>
+              )}
+              <div>
+                <label className={labelCls} htmlFor="ob-bank">{hasBank ? "Ngân hàng mới" : "Ngân hàng"}</label>
+                <select id="ob-bank" className={inputCls} value={bankBin} onChange={(e) => setBankBin(e.target.value)}>
+                  <option value="">Chọn ngân hàng</option>
+                  {BANKS.map((b) => (
+                    <option key={b.bin} value={b.bin}>{b.short} — {b.name}</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className={labelCls} htmlFor="ob-acc">Số tài khoản</label>
+                <input
+                  id="ob-acc"
+                  className={inputCls}
+                  inputMode="numeric"
+                  autoComplete="off"
+                  value={accountNo}
+                  maxLength={19}
+                  onChange={(e) => setAccountNo(e.target.value.replace(/\D/g, ""))}
+                  placeholder="0987654321"
+                />
+              </div>
+              <div>
+                <label className={labelCls} htmlFor="ob-name">Tên chủ tài khoản</label>
+                <input
+                  id="ob-name"
+                  className={`${inputCls} uppercase tracking-wide`}
+                  autoComplete="off"
+                  value={accountName}
+                  maxLength={50}
+                  onChange={(e) => setAccountName(toBankName(e.target.value))}
+                  placeholder="NGUYEN THU HIEN"
+                />
+                <p className={`mt-1 text-xs ${nameMismatch ? "text-amber-700" : "text-[#8A8693]"}`}>
+                  {nameMismatch
+                    ? `Khác tên tài khoản của bạn (${toBankName(user.name || "")}). Tên chủ tài khoản phải trùng tên trên CCCD, nếu không Admin sẽ không chuyển tiền.`
+                    : "Tự viết hoa không dấu. Phải trùng tên trên CCCD."}
+                </p>
+              </div>
+              {hasBank && editingBank && (
+                <div>
+                  <label className={labelCls} htmlFor="ob-otp">Mã OTP</label>
+                  <div className="flex gap-2">
+                    <input
+                      id="ob-otp"
+                      className={`${inputCls} tracking-[0.4em]`}
+                      inputMode="numeric"
+                      value={otp}
+                      maxLength={6}
+                      onChange={(e) => setOtp(e.target.value.replace(/\D/g, ""))}
+                      placeholder="••••••"
+                    />
+                    <button type="button" onClick={sendOtp} disabled={busy || otpWait > 0} className="mc-btn-soft flex-none whitespace-nowrap disabled:opacity-50">
+                      {otpWait > 0 ? `Gửi lại (${otpWait}s)` : otpSentAt ? "Gửi lại mã" : "Gửi mã"}
+                    </button>
+                  </div>
+                  <p className="mt-1 text-xs text-[#8A8693]">Mã gửi về {user.email}, hiệu lực 5 phút.</p>
+                </div>
+              )}
+              <div className="flex gap-2.5 rounded-2xl bg-emerald-50 p-3.5 text-xs leading-relaxed text-emerald-800">
+                <span aria-hidden="true">🔒</span>
+                <span>Chỉ dùng để chuyển tiền thuê cho bạn sau mỗi đơn hoàn thành. Mỗi lần đổi tài khoản cần mã OTP và bạn sẽ nhận thông báo.</span>
+              </div>
+            </div>
+          )}
+
+          {step === 3 && (
+            <div className="grid gap-4">
+              {kyc === "pending" || kyc === "verified" ? (
+                <div className={`rounded-2xl p-4 text-sm ${kyc === "verified" ? "bg-emerald-50 text-emerald-800" : "bg-amber-50 text-amber-800"}`}>
+                  {kyc === "verified" ? "✓ Danh tính của bạn đã được xác minh." : "⏳ Hồ sơ đã gửi, Admin sẽ duyệt trong 1–2 ngày làm việc."}
+                </div>
+              ) : (
+                <>
+                  {kyc === "rejected" && (
+                    <p className="rounded-2xl bg-red-50 p-3.5 text-sm text-red-700">
+                      Hồ sơ trước bị từ chối{user.kycRejectedReason ? `: ${user.kycRejectedReason}` : ""}. Vui lòng chụp lại.
+                    </p>
+                  )}
+                  <p className="text-sm text-[#55525F]">
+                    Chụp rõ nét, đủ 4 góc, không bị lóa. Thông tin chỉ dùng để xác minh và được bảo mật.
+                  </p>
+                  <div className="grid grid-cols-3 gap-2.5">
+                    {([
+                      ["front", "Mặt trước CCCD"],
+                      ["back", "Mặt sau CCCD"],
+                      ["selfie", "Ảnh chân dung"],
+                    ] as const).map(([key, label]) => (
+                      <label
+                        key={key}
+                        className="relative flex aspect-[4/5] cursor-pointer flex-col items-center justify-center gap-1.5 overflow-hidden rounded-2xl border border-dashed border-[#E6DCD6] bg-[#FFFAF7] p-2 text-center text-xs text-[#55525F] hover:border-[#FF5428]"
+                      >
+                        {kycImages[key] ? (
+                          <img src={imgUrl(kycImages[key])} alt={label} className="absolute inset-0 h-full w-full object-cover" />
+                        ) : kycUploading === key ? (
+                          <Spinner />
+                        ) : (
+                          <>
+                            <span className="text-2xl" aria-hidden="true">{key === "selfie" ? "🤳" : "🪪"}</span>
+                            <span className="font-medium">{label}</span>
+                            <span className="text-[11px] text-[#8A8693]">Bấm để chọn ảnh</span>
+                          </>
+                        )}
+                        <input type="file" accept="image/*" className="sr-only" onChange={(e) => void uploadKyc(key, e.target.files?.[0])} />
+                      </label>
+                    ))}
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+
+          {step === 4 && (
+            <div className="grid gap-3">
+              <p className="text-sm text-[#55525F]">Bạn đã hoàn tất đăng ký. Việc tiếp theo:</p>
+              {[
+                ["✓", "Thông tin gian hàng", "Đã lưu", "text-emerald-600"],
+                ["✓", "Tài khoản nhận tiền", profile?.bankName ? `${profile.bankName} · ${profile.bankAccountNoMasked ?? ""}` : "Đã lưu", "text-emerald-600"],
+                kyc === "verified"
+                  ? ["✓", "Xác minh danh tính", "Đã duyệt", "text-emerald-600"]
+                  : ["⏳", "Xác minh danh tính", "Đang chờ Admin duyệt (1–2 ngày)", "text-amber-600"],
+              ].map(([icon, label, sub, cls]) => (
+                <div key={label} className="flex items-center gap-3 rounded-2xl border border-[#F1E4DC] p-3.5">
+                  <span className={`text-lg ${cls}`} aria-hidden="true">{icon}</span>
+                  <div>
+                    <p className="text-sm font-semibold text-[#1D1B26]">{label}</p>
+                    <p className="text-xs text-[#8A8693]">{sub}</p>
+                  </div>
+                </div>
+              ))}
+              {kyc !== "verified" && (
+                <p className="rounded-2xl bg-[#FFF8F4] p-3.5 text-xs leading-relaxed text-[#55525F]">
+                  Bạn có thể soạn sản phẩm ngay bây giờ. Sản phẩm được lưu ở dạng <b>bản nháp</b> và tự chuyển sang chờ duyệt khi KYC được duyệt.
+                </p>
+              )}
+            </div>
+          )}
+
+          {error && (
+            <p role="alert" className="mt-4 rounded-xl bg-red-50 px-3.5 py-2.5 text-sm text-red-700">
+              {error}
+            </p>
+          )}
+        </div>
+
+        {/* Chân khung: ghim cuối màn hình */}
+        <div className="flex flex-none gap-2.5 border-t border-[#F1E4DC] bg-white px-5 py-4 sm:rounded-b-3xl sm:px-7">
+          {step === 4 ? (
+            <button type="button" onClick={() => onDone("products")} className="mc-btn-soft flex-1 whitespace-nowrap">
+              Để sau
+            </button>
+          ) : step > 1 && !bankOnly ? (
+            <button type="button" onClick={() => { setError(""); setStep((s) => (s - 1) as OnboardStep) }} className="mc-btn-soft flex-1">
+              Quay lại
+            </button>
+          ) : (
+            <button type="button" onClick={onClose} className="mc-btn-soft flex-1">
+              {bankOnly ? "Hủy" : "Để sau"}
+            </button>
+          )}
+          <button type="button" onClick={primary.onClick} disabled={busy} className="btn-primary flex flex-[2] items-center justify-center gap-2 disabled:opacity-60">
+            {busy && <Spinner sm />} {primary.label}
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+/** Thanh nhắc hoàn thiện gian hàng (hiện ở khu vực chủ đồ khi chưa xong 3 bước) */
+function OwnerSetupBanner({
+  profile,
+  user,
+  onContinue,
+}: {
+  profile: OwnerProfile | null
+  user: User
+  onContinue: () => void
+}) {
+  const done = onboardingDone(profile, user.kycStatus)
+  if (done >= 3 && user.kycStatus === "verified") return null
+  const waitingKyc = done >= 3 && user.kycStatus === "pending"
+  return (
+    <div className="mx-auto max-w-7xl px-5 pt-6">
+      <div className={`flex flex-wrap items-center gap-4 rounded-2xl border p-4 ${waitingKyc ? "border-amber-200 bg-amber-50" : "border-[#FFD3C2] bg-[#FFF4EE]"}`}>
+        <div className="min-w-[200px] flex-1">
+          <p className="text-sm font-semibold text-[#1D1B26]">
+            {waitingKyc ? "Đang chờ duyệt xác minh danh tính" : `Hoàn thiện gian hàng · ${done}/3 bước`}
+          </p>
+          <p className="mt-0.5 text-xs text-[#55525F]">
+            {waitingKyc
+              ? "Bạn vẫn soạn được sản phẩm. Sản phẩm sẽ tự gửi duyệt khi KYC được duyệt."
+              : user.kycStatus === "rejected"
+                ? "Hồ sơ KYC bị từ chối, vui lòng gửi lại để bắt đầu cho thuê."
+                : "Xong cả 3 bước để sản phẩm của bạn được hiển thị cho người thuê."}
+          </p>
+          <div className="mt-2.5 h-1.5 w-full max-w-sm overflow-hidden rounded-full bg-white">
+            <div className="h-full rounded-full bg-[#FF5428] transition-all" style={{ width: `${(done / 3) * 100}%` }} />
+          </div>
+        </div>
+        {!waitingKyc && (
+          <button type="button" onClick={onContinue} className="btn-primary px-5">
+            Tiếp tục
+          </button>
+        )}
+      </div>
+    </div>
+  )
+}
+
 function PublicApp() {
   const [screen, setScreen] = useState<Screen>("home")
   const [area, setArea] = useState<"renter" | "owner">("renter")
@@ -8136,6 +11406,11 @@ function PublicApp() {
     start: string
     end: string
   }>({ start: "", end: "" })
+  // Phân loại + số lượng của đơn đang thanh toán; cartItemId khi đi từ giỏ hàng
+  const [checkoutPick, setCheckoutPick] = useState<(RentPick & { cartItemId?: number }) | undefined>()
+  // Nhiều món từ giỏ hàng (null = đặt một món như cũ)
+  const [checkoutLines, setCheckoutLines] = useState<CheckoutLine[] | null>(null)
+  const [resumeCheckoutAfterAuth, setResumeCheckoutAfterAuth] = useState(false)
 
   const [allItems, setAllItems] = useState<Item[]>([])
   const [allRentals, setAllRentals] = useState<Rental[]>([])
@@ -8227,10 +11502,76 @@ function PublicApp() {
     refreshCart()
   }, [user?.id, refreshCart])
 
+  // 5) Tự cập nhật mỗi 15 giây (và ngay khi quay lại tab): đơn mới, trạng thái đơn, giải ngân, giỏ hàng
+  const knownOwnerRentals = useRef<Set<string> | null>(null)
+  useEffect(() => {
+    knownOwnerRentals.current = null
+  }, [user?.id])
+  useLiveRefresh(
+    () => {
+      if (!user) return
+      Promise.all([api.rentals.mine(), user.isOwner ? api.rentals.owner() : Promise.resolve([] as Rental[])])
+        .then(([a, b]) => {
+          const m = new Map<string, Rental>()
+          ;[...a, ...b].forEach((r) => m.set(r.id, r))
+          setAllRentals([...m.values()])
+          // Chủ đồ: báo ngay khi có đơn mới đặt (không cần F5)
+          const ids = new Set(b.map((r) => r.id))
+          const before = knownOwnerRentals.current
+          if (before) {
+            const fresh = b.filter((r) => !before.has(r.id) && (r.status as string) !== "pending_payment")
+            if (fresh.length === 1) addToast(`Có đơn thuê mới ${fresh[0].id}: ${fresh[0].itemTitle}`, "success")
+            else if (fresh.length > 1) addToast(`Có ${fresh.length} đơn thuê mới`, "success")
+          }
+          knownOwnerRentals.current = ids
+        })
+        .catch(() => {})
+      if (user.isOwner) {
+        api.payouts.mine().then(setAllPayouts).catch(() => {})
+        api.items
+          .mine()
+          .then((mine) =>
+            setAllItems((prev) => {
+              const m = new Map<number, Item>()
+              ;[...prev, ...mine].forEach((i) => m.set(i.id, i))
+              return [...m.values()]
+            }),
+          )
+          .catch(() => {})
+      }
+      refreshCart()
+    },
+    15000,
+    [user?.id, user?.isOwner],
+  )
+
   // Owner-profile registry — mirrors a future OWNER_PROFILES DB table
   const [ownerProfiles, setOwnerProfiles] =
     useState<OwnerProfile[]>(OWNER_PROFILES)
   const [showBecomeOwner, setShowBecomeOwner] = useState(false)
+  // Đăng ký người cho thuê 3 bước
+  const [myOwnerProfile, setMyOwnerProfile] = useState<OwnerProfile | null>(null)
+  const [onboardBankOnly, setOnboardBankOnly] = useState(false)
+  const [onboardStart, setOnboardStart] = useState<OnboardStep | undefined>(undefined)
+  useEffect(() => {
+    if (!user?.isOwner) {
+      setMyOwnerProfile(null)
+      return
+    }
+    let alive = true
+    api.ownerProfile
+      .me()
+      .then((p) => alive && setMyOwnerProfile(p))
+      .catch(() => alive && setMyOwnerProfile(null))
+    return () => {
+      alive = false
+    }
+  }, [user?.id, user?.isOwner])
+  function openOnboarding(opts?: { bankOnly?: boolean; start?: OnboardStep }) {
+    setOnboardBankOnly(Boolean(opts?.bankOnly))
+    setOnboardStart(opts?.start)
+    setShowBecomeOwner(true)
+  }
 
   const [toasts, setToasts] = useState<Toast[]>([])
   const [notifs, setNotifs] = useState<{
@@ -8272,8 +11613,16 @@ function PublicApp() {
         .catch(() => {})
     }
     load()
-    const t = setInterval(load, 30000)
-    return () => clearInterval(t)
+    // Thông báo: 15 giây một lần khi tab đang mở, và ngay khi quay lại tab
+    const t = setInterval(() => document.visibilityState === "visible" && load(), 15000)
+    const onBack = () => document.visibilityState === "visible" && load()
+    window.addEventListener("focus", onBack)
+    document.addEventListener("visibilitychange", onBack)
+    return () => {
+      clearInterval(t)
+      window.removeEventListener("focus", onBack)
+      document.removeEventListener("visibilitychange", onBack)
+    }
   }, [user?.id])
 
   function addNotif(msg: string) {
@@ -8283,10 +11632,14 @@ function PublicApp() {
 
   function handleAuth(u: User) {
     setUser(u)
-    const openOwner = authMode === "owner" && u.isOwner
+    const resumeCheckout = resumeCheckoutAfterAuth && checkoutItem !== null
+    setResumeCheckoutAfterAuth(false)
+    const openOwner = !resumeCheckout && authMode === "owner" && u.isOwner
     setArea(openOwner ? "owner" : "renter")
-    setScreen(openOwner ? "owner_products" : "home")
-    if (authMode === "owner" && !u.isOwner) setShowBecomeOwner(true)
+    setScreen(
+      resumeCheckout ? "checkout" : openOwner ? "owner_products" : "home",
+    )
+    if (authMode === "owner" && !u.isOwner) openOnboarding()
     addToast(`Chào mừng ${u.name}!`, "success")
   }
   function handleLogout() {
@@ -8308,7 +11661,7 @@ function PublicApp() {
       setScreen("owner_products")
       return
     }
-    setShowBecomeOwner(true)
+    openOnboarding()
   }
   async function handleProfileUpdate(patch: Partial<User>) {
     try {
@@ -8354,9 +11707,24 @@ function PublicApp() {
     setSelectedItem(item)
     setScreen("detail")
   }
-  async function handleAddToCart(item: Item, start: string, end: string) {
+  async function openConversationProduct(itemId: number) {
+    const existingItem = allItems.find((item) => item.id === itemId)
+    if (existingItem) {
+      setArea("renter")
+      handleSelect(existingItem)
+      return
+    }
     try {
-      await api.commerce.addToCart(item.id, start, end)
+      const item = await api.items.get(itemId)
+      setArea("renter")
+      handleSelect(item)
+    } catch (e: any) {
+      addToast(e.message, "error")
+    }
+  }
+  async function handleAddToCart(item: Item, start: string, end: string, pick?: RentPick) {
+    try {
+      await api.commerce.addToCart(item.id, start, end, pick?.variantId, pick?.qty)
       refreshCart()
       addToast("Đã thêm vào giỏ hàng 🛒", "success")
     } catch (e: any) {
@@ -8368,26 +11736,62 @@ function PublicApp() {
     setScreen("shop")
     window.scrollTo({ top: 0 })
   }
-  function handleCheckout(item: Item, start: string, end: string) {
+  function handleCheckout(item: Item, start: string, end: string, pick?: RentPick & { cartItemId?: number }) {
+    setCheckoutItem(item)
+    setCheckoutDates({ start, end })
+    setCheckoutPick(pick)
+    setCheckoutLines(null)
     if (!user) {
+      setAuthMode("renter")
+      setResumeCheckoutAfterAuth(true)
       setScreen("auth")
       return
     }
-    setCheckoutItem(item)
-    setCheckoutDates({ start, end })
+    setScreen("checkout")
+  }
+  /** Thanh toán nhiều dòng trong giỏ cùng lúc */
+  function handleCheckoutLines(lines: CheckoutLine[]) {
+    if (!lines.length) return
+    if (lines.length === 1) {
+      const l = lines[0]
+      handleCheckout(l.item, l.start, l.end, { ...(l.pick ?? { variantId: null, qty: 1 }), cartItemId: l.cartItemId })
+      return
+    }
+    setCheckoutItem(lines[0].item)
+    setCheckoutDates({ start: lines[0].start, end: lines[0].end })
+    setCheckoutPick(undefined)
+    setCheckoutLines(lines)
     setScreen("checkout")
   }
   const [lastRental, setLastRental] = useState<Rental | null>(null)
+  const [lastRentalsExtra, setLastRentalsExtra] = useState<Rental[]>([])
   const [editingItem, setEditingItem] = useState<Item | null>(null)
 
-  function handleBookingConfirm(rental: Rental) {
-    api.commerce
-      .removeFromCart(rental.itemId)
-      .then(refreshCart)
-      .catch(() => {})
-    setAllRentals((rs) => [rental, ...rs])
-    setLastRental(rental)
-    addNotif(`Đơn ${rental.id} đã được gửi cho ${rental.ownerName}`)
+  function handleBookingConfirm(rentals: Rental[]) {
+    if (!rentals.length) return
+    if (checkoutLines) {
+      // Nhiều món từ giỏ → bỏ đúng các dòng đã đặt
+      Promise.all(checkoutLines.filter((l) => l.cartItemId).map((l) => api.commerce.removeCartLine(l.cartItemId!)))
+        .then(refreshCart)
+        .catch(() => refreshCart())
+    } else {
+      // Đặt từ giỏ → bỏ đúng dòng đó; đặt thẳng sản phẩm một loại → bỏ sản phẩm khỏi giỏ như trước
+      const removal = checkoutPick?.cartItemId
+        ? api.commerce.removeCartLine(checkoutPick.cartItemId)
+        : checkoutItem && !isMulti(checkoutItem)
+          ? api.commerce.removeFromCart(rentals[0].itemId)
+          : null
+      removal?.then(refreshCart).catch(() => {})
+    }
+    setAllRentals((rs) => [...rentals, ...rs])
+    setLastRental(rentals[0])
+    setLastRentalsExtra(rentals.slice(1))
+    addNotif(
+      rentals.length > 1
+        ? `${rentals.length} đơn (${rentals.map((r) => r.id).join(", ")}) đã được gửi cho chủ đồ`
+        : `Đơn ${rentals[0].id} đã được gửi cho ${rentals[0].ownerName}`,
+    )
+    setCheckoutLines(null)
     setScreen("booking_success")
   }
   function toggleFav(id: number) {
@@ -8400,6 +11804,11 @@ function PublicApp() {
       return has ? fs.filter((f) => f !== id) : [...fs, id]
     })
   }
+  const [cancelReq, setCancelReq] = useState<{ rental: Rental; mode: CancelMode } | null>(null)
+  const [evidenceReq, setEvidenceReq] = useState<{
+    id: string
+    action: "DELIVERED" | "RETURNED"
+  } | null>(null)
   async function handleRentalUpdate(id: string, status: RentalStatus) {
     const r = allRentals.find((x) => x.id === id)
     if (!r || !user) return
@@ -8410,8 +11819,19 @@ function PublicApp() {
       in_use: "RECEIVED",
       returned: "RETURNED",
       deposit_refunded: "RELEASE",
+      no_show: "NO_SHOW",
     }
     const action = map[status] ?? (isOwner ? "REJECT" : "CANCEL") // "cancelled"
+    // Giao đồ / trả đồ: bắt buộc chụp ảnh tình trạng -> mở hộp chụp ảnh thay vì gọi API ngay
+    if (action === "DELIVERED" || action === "RETURNED") {
+      setEvidenceReq({ id, action })
+      return
+    }
+    // Hủy / từ chối / khách không đến: mở hộp thoại chọn lý do + xem trước tiền hoàn
+    if (action === "CANCEL" || action === "REJECT" || action === "NO_SHOW") {
+      setCancelReq({ rental: r, mode: action === "CANCEL" ? "renter" : action === "REJECT" ? "owner_reject" : "no_show" })
+      return
+    }
     try {
       const updated = await api.rentals.updateStatus(id, action)
       setAllRentals((rs) => rs.map((x) => (x.id === id ? updated : x)))
@@ -8455,9 +11875,21 @@ function PublicApp() {
         district: data.district,
         images: data.images,
         tags: data.tags,
-      })
+        variantLabel: data.variantLabel,
+        minQuantity: data.minQuantity,
+        variants: data.variants,
+        deliveryEnabled: (data as DeliveryOptions).deliveryEnabled,
+        deliveryFee: (data as DeliveryOptions).deliveryFee,
+        freeSameDistrict: (data as DeliveryOptions).freeSameDistrict,
+        freeDeliveryMin: (data as DeliveryOptions).freeDeliveryMin,
+      } as Parameters<typeof api.items.create>[0])
       setAllItems((is) => [item, ...is])
-      addToast("Sản phẩm đã gửi duyệt!", "success")
+      addToast(
+        item.status === "draft"
+          ? "Đã lưu bản nháp. Sản phẩm tự gửi duyệt khi KYC của bạn được duyệt."
+          : "Sản phẩm đã gửi duyệt!",
+        "success",
+      )
       setScreen("owner_products")
     } catch (e: any) {
       addToast(e.message, "error")
@@ -8474,9 +11906,46 @@ function PublicApp() {
   }
   const unread = notifs.filter((n) => !n.read).length
   const showNav = screen !== "auth"
+  const shellScreens: Screen[] =
+    area === "owner"
+      ? ["owner_products", "owner_orders", "owner_payouts", "owner_account", "kyc"]
+      : ["account", "my_orders", "cart"]
+  const inShell = !!user && shellScreens.includes(screen)
+  const shell = (node: React.ReactNode) =>
+    inShell && user ? (
+      <AreaShell
+        user={user}
+        area={area}
+        screen={screen}
+        setScreen={setScreen}
+        onLogout={handleLogout}
+        onBecomeOwner={handleBecomeOwnerClick}
+        onSwitchArea={() => {
+          if (area === "owner") {
+            setArea("renter")
+            setScreen("account")
+          } else {
+            setArea("owner")
+            setScreen("owner_products")
+          }
+        }}
+        badges={
+          area === "owner"
+            ? { owner_orders: allRentals.filter((r) => r.ownerId === user.id && r.status === "escrow_held").length }
+            : { cart: cartCount }
+        }
+      >
+        {area === "owner" && (
+          <OwnerSetupBanner profile={myOwnerProfile} user={user} onContinue={() => openOnboarding()} />
+        )}
+        {node}
+      </AreaShell>
+    ) : (
+      node
+    )
 
   return (
-    <div className="min-h-screen bg-[#F5F5F5]">
+    <div className="min-h-screen bg-[#FFF8F4]">
       <style>{GLOBAL_CSS}</style>
       {showNav && area === "renter" && (
         <RenterNavbar
@@ -8501,6 +11970,7 @@ function PublicApp() {
           notifs={notifs}
           favorites={favorites}
           cartCount={cartCount}
+          onSearch={(q) => handleCatalogSearch(q, "")}
         />
       )}
       {showNav && area === "owner" && user && (
@@ -8525,12 +11995,37 @@ function PublicApp() {
         />
       )}
 
-      {/* BecomeOwner modal — shown on top of any screen */}
-      <BecomeOwnerModal
-        open={showBecomeOwner}
-        onClose={() => setShowBecomeOwner(false)}
-        onSubmit={handleBecomeOwnerSubmit}
-      />
+      {/* Đăng ký người cho thuê 3 bước — hiện trên mọi màn hình */}
+      {user && (
+        <OwnerOnboardingWizard
+          open={showBecomeOwner}
+          user={user}
+          profile={myOwnerProfile}
+          startStep={onboardStart}
+          bankOnly={onboardBankOnly}
+          onClose={() => {
+            setShowBecomeOwner(false)
+            // Đã lưu ít nhất bước 1 thì đưa vào khu vực chủ đồ, thanh tiến độ sẽ nhắc làm tiếp
+            if (!onboardBankOnly && myOwnerProfile && area !== "owner") {
+              setArea("owner")
+              setScreen("owner_products")
+            }
+          }}
+          onSaved={(p) => {
+            setMyOwnerProfile(p)
+            setOwnerProfiles((ps) => [...ps.filter((x) => x.userId !== p.userId), p])
+            setUser((u) => (u ? { ...u, isOwner: true } : u))
+            if (onboardBankOnly) addToast("Đã cập nhật tài khoản nhận tiền", "success")
+          }}
+          onKycSent={() => setUser((u) => (u ? { ...u, kycStatus: "pending" } : u))}
+          onDone={(go) => {
+            setShowBecomeOwner(false)
+            setArea("owner")
+            setScreen(go === "add" ? "owner_add" : "owner_products")
+            addToast("Chúc mừng! Bạn đã trở thành Người cho thuê 🎉", "success")
+          }}
+        />
+      )}
 
       {screen === "auth" && (
         <AuthScreen
@@ -8563,6 +12058,7 @@ function PublicApp() {
       )}
       {screen === "products" && (
         <ProductsScreen
+          key={`${catalogSearch}|${catalogCity}|${catalogCategory}`}
           items={allItems}
           user={user}
           onSelect={handleSelect}
@@ -8589,14 +12085,19 @@ function PublicApp() {
           onAuthClick={() => setScreen("auth")}
           onAddToCart={handleAddToCart}
           onOpenShop={openShop}
+          ownerItems={allItems}
         />
       )}
-      {screen === "cart" && user && (
+      {screen === "cart" && user && shell(
         <CartScreen
           items={allItems}
-          onCheckoutItem={(it: Item, st: string, en: string) => {
+          onCheckoutItem={(it: Item, st: string, en: string, pick?: RentPick & { cartItemId?: number }) => {
             setSelectedItem(it)
-            handleCheckout(it, st, en)
+            handleCheckout(it, st, en, pick)
+          }}
+          onCheckoutLines={(lines: CheckoutLine[]) => {
+            setSelectedItem(lines[0].item)
+            handleCheckoutLines(lines)
           }}
           onOpenShop={openShop}
           onChanged={refreshCart}
@@ -8628,15 +12129,13 @@ function PublicApp() {
       )}
       {screen === "checkout" && checkoutItem && user && (
         <CheckoutScreen
-          item={checkoutItem}
-          start={checkoutDates.start}
-          end={checkoutDates.end}
+          lines={checkoutLines ?? [{ item: checkoutItem, start: checkoutDates.start, end: checkoutDates.end, pick: checkoutPick, cartItemId: checkoutPick?.cartItemId }]}
           user={user}
           onConfirm={handleBookingConfirm}
-          onBack={() => setScreen("detail")}
+          onBack={() => setScreen(checkoutLines ? "cart" : "detail")}
         />
       )}
-      {screen === "my_orders" && user && (
+      {screen === "my_orders" && user && shell(
         <MyOrdersScreen
           rentals={allRentals}
           user={user}
@@ -8644,9 +12143,10 @@ function PublicApp() {
           onReview={handleReview}
           onUpdate={handleRentalUpdate}
           reviewedRentals={reviewedRentals}
+          onBrowse={() => setScreen("products")}
         />
       )}
-      {screen === "account" && user && (
+      {screen === "account" && user && shell(
         <AccountScreen
           user={user}
           onUpdate={(u) => {
@@ -8661,13 +12161,14 @@ function PublicApp() {
           rentals={allRentals}
         />
       )}
-      {screen === "kyc" && user && (
+      {screen === "kyc" && user && shell(
         <KYCScreen user={user} onSubmit={handleKYCSubmit} />
       )}
-      {screen === "owner_products" && user && (
+      {screen === "owner_products" && user && shell(
         <OwnerProductsScreen
           items={allItems}
           user={user}
+          rentals={allRentals}
           setScreen={setScreen}
           onDelete={async (id) => {
             try {
@@ -8679,16 +12180,26 @@ function PublicApp() {
             }
           }}
           onToggleStatus={(id) => {
-            setAllItems((is) =>
-              is.map((i) =>
-                i.id === id
-                  ? {
-                      ...i,
-                      status: i.status === "inactive" ? "active" : "inactive",
-                    }
-                  : i,
-              ),
-            )
+            const current = allItems.find((i) => i.id === id)
+            if (!current) return
+            if (current.status !== "active" && current.status !== "inactive") {
+              addToast("Sản phẩm đang chờ duyệt hoặc bị từ chối nên chưa thể ẩn/hiện", "error")
+              return
+            }
+            const visible = current.status === "inactive"
+            const apply = (status: Item["status"]) =>
+              setAllItems((is) => is.map((i) => (i.id === id ? { ...i, status } : i)))
+            apply(visible ? "active" : "inactive") // đổi ngay trên màn hình
+            api.items
+              .setVisibility(id, visible)
+              .then((saved) => {
+                apply(saved.status)
+                addToast(visible ? "Đã hiện sản phẩm cho người thuê" : "Đã ẩn sản phẩm khỏi trang thuê")
+              })
+              .catch((e) => {
+                apply(current.status) // lưu không được thì trả lại như cũ
+                addToast(e instanceof Error ? e.message : "Không lưu được trạng thái", "error")
+              })
           }}
           onEdit={(item) => {
             setEditingItem(item)
@@ -8727,7 +12238,7 @@ function PublicApp() {
           onBack={() => setScreen("owner_products")}
         />
       )}
-      {screen === "owner_orders" && user && (
+      {screen === "owner_orders" && user && shell(
         <OwnerOrdersScreen
           rentals={allRentals}
           user={user}
@@ -8738,10 +12249,10 @@ function PublicApp() {
           addNotif={addNotif}
         />
       )}
-      {screen === "owner_payouts" && user && (
+      {screen === "owner_payouts" && user && shell(
         <OwnerPayoutsScreen payouts={allPayouts} user={user} />
       )}
-      {screen === "owner_account" && user && (
+      {screen === "owner_account" && user && shell(
         <OwnerAccountScreen
           user={user}
           rentals={allRentals}
@@ -8752,16 +12263,21 @@ function PublicApp() {
             )
           }}
           onLogout={handleLogout}
+          ownerProfile={myOwnerProfile}
+          onEditBank={() => openOnboarding({ bankOnly: true, start: 2 })}
         />
       )}
       {screen === "booking_success" && (
         <BookingSuccessScreen
           rental={lastRental}
+          others={lastRentalsExtra}
           onViewOrders={() => setScreen("my_orders")}
           onHome={() => setScreen("home")}
         />
       )}
-      {screen === "inbox" && user && <InboxScreen user={user} />}
+      {screen === "inbox" && user && (
+        <InboxScreen user={user} onOpenProduct={openConversationProduct} />
+      )}
 
       {/* Footer on home/products */}
       {(screen === "home" || screen === "products") && (
@@ -8769,7 +12285,7 @@ function PublicApp() {
       )}
 
       {/* AI chat — only for logged in renter/owner */}
-      <AIChatWidget user={user} />
+      <AIChatWidget user={user} items={allItems} onSelectItem={handleSelect} />
 
       {/* Dev nav */}
       <div className="hidden fixed bottom-4 left-1/2 -translate-x-1/2 z-50 flex gap-1 flex-wrap justify-center bg-[#1A1A1A]/90 backdrop-blur px-3 py-2 rounded-2xl shadow-xl max-w-[95vw]">
@@ -8866,6 +12382,47 @@ function PublicApp() {
         ))}
       </div>
 
+      <CancelRentalDialog
+        rental={cancelReq?.rental ?? null}
+        mode={cancelReq?.mode ?? "renter"}
+        noShowFeePct={Number(publicSettingsCache.no_show_fee_pct ?? 50)}
+        onClose={() => setCancelReq(null)}
+        onDone={(updated) => {
+          const mode = cancelReq?.mode
+          setCancelReq(null)
+          setAllRentals((rs) => rs.map((x) => (x.id === updated.id ? updated : x)))
+          if (user?.isOwner)
+            api.payouts
+              .mine()
+              .then(setAllPayouts)
+              .catch(() => {})
+          addToast(
+            mode === "owner_reject"
+              ? `Đã từ chối đơn ${updated.id}, người thuê được hoàn 100%`
+              : mode === "no_show"
+                ? `Đã hủy đơn ${updated.id} do khách không đến nhận`
+                : `Đã hủy đơn ${updated.id}`,
+            "success",
+          )
+        }}
+      />
+      {evidenceReq && (
+        <EvidenceModal
+          rentalId={evidenceReq.id}
+          action={evidenceReq.action}
+          onClose={() => setEvidenceReq(null)}
+          onDone={(updated) => {
+            setAllRentals((rs) => rs.map((x) => (x.id === updated.id ? updated : x)))
+            setEvidenceReq(null)
+            addToast(
+              evidenceReq.action === "DELIVERED"
+                ? "Đã xác nhận giao đồ kèm ảnh tình trạng"
+                : "Đã xác nhận trả đồ kèm ảnh tình trạng",
+              "success",
+            )
+          }}
+        />
+      )}
       <ToastContainer
         toasts={toasts}
         dismiss={(id) => setToasts((t) => t.filter((x) => x.id !== id))}
@@ -8877,12 +12434,36 @@ function PublicApp() {
 // ─── ADMIN LOGIN PAGE (standalone at /admin/login) ────────────────────────────
 function AdminLoginPage() {
   const [adminUser, setAdminUser] = useState<User | null>(null)
+  // F5 / mở lại tab: còn token admin thì đăng nhập lại tự động (không bắt nhập lại)
+  const [restoring, setRestoring] = useState(() => !!tokenStore.get())
   const nav = useNavigate()
+  const loc = useLocation()
+  useEffect(() => {
+    if (!tokenStore.get()) return
+    api.auth
+      .me()
+      .then((u) => {
+        if (u.role === "admin") {
+          setAdminUser(u)
+          if (loc.pathname === "/admin" || loc.pathname === "/admin/login") nav("/admin/dashboard", { replace: true })
+        } else tokenStore.clear()
+      })
+      .catch(() => tokenStore.clear())
+      .finally(() => setRestoring(false))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+  if (restoring)
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#0F172A] text-sm text-white/70">
+        Đang khôi phục phiên quản trị…
+      </div>
+    )
   if (adminUser)
     return (
       <AdminApp
         admin={adminUser}
         onLogout={() => {
+          api.auth.logout()
           setAdminUser(null)
           nav("/admin/login")
         }}

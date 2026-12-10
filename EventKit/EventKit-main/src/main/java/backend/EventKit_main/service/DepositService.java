@@ -11,30 +11,25 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
 
-/**
- * Bảo vệ tiền cọc. Quy tắc: - Sau khi khách trả đồ (status = returned), chủ đồ
- * có 3 ngày để gửi yêu cầu khấu trừ (kèm lý do, bằng chứng). - Không gửi yêu
- * cầu trong 3 ngày -> cọc tự động hoàn 100% cho khách (chủ đồ không thể "im
- * lặng giữ cọc"). - Khách có 48 giờ phản hồi: đồng ý -> khấu trừ đúng số tiền;
- * phản đối -> chuyển admin. - Khách không phản hồi sau 48 giờ -> chuyển admin
- * (KHÔNG tự trừ tiền khách). - Admin quyết định số tiền khấu trừ cuối cùng
- * (0..tiền cọc). Mọi thao tác ghi DEPOSIT_LEDGER.
- */
 @Service
 public class DepositService {
 	public static final int OWNER_CLAIM_DAYS = 3;
 	public static final int RENTER_RESPOND_HOURS = 48;
 
+	private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(DepositService.class);
+
 	private final JdbcTemplate jdbc;
+	private final RentalService rentalService;
 	/**
-	 * MẶC ĐỊNH TẮT: bật (eventkit.deposit.auto-jobs=true) chỉ sau khi settle() đã
-	 * gọi chuyển tiền thật.
+	 * Mac dinh BAT: settle() da tao dung khoan giai ngan (PAYOUTS) + hoan tien (REFUNDS) cho admin
+	 * chuyen khoan. Tat bang eventkit.deposit.auto-jobs=false.
 	 */
-	@Value("${eventkit.deposit.auto-jobs:false}")
+	@Value("${eventkit.deposit.auto-jobs:true}")
 	private boolean autoJobsEnabled;
 
-	public DepositService(JdbcTemplate jdbc) {
+	public DepositService(JdbcTemplate jdbc, RentalService rentalService) {
 		this.jdbc = jdbc;
+		this.rentalService = rentalService;
 	}
 
 	private Map<String, Object> rental(String id) {
@@ -100,6 +95,8 @@ public class DepositService {
 		jdbc.update("INSERT INTO DEPOSIT_CLAIMS(rental_id, owner_id, amount, reason, evidence_urls) VALUES (?,?,?,?,?)",
 				rid, ownerId, amount, reason.trim(), evidence.trim());
 		jdbc.update("UPDATE RENTALS SET deposit_status = 'claimed' WHERE rental_id = ?", rid);
+		notify(r.get("RENTER_ID"), "Chủ đồ yêu cầu khấu trừ " + amount + " đ từ tiền cọc. Bạn có "
+				+ RENTER_RESPOND_HOURS + " giờ để phản hồi.");
 	}
 
 	/**
@@ -119,7 +116,7 @@ public class DepositService {
 			jdbc.update(
 					"UPDATE DEPOSIT_CLAIMS SET status='accepted', renter_response=?, final_deduct=?, responded_at=SYSTIMESTAMP, resolved_at=SYSTIMESTAMP WHERE rental_id=?",
 					message, amount, rid);
-			settle(rid, num(r.get("DEPOSIT")), amount);
+			settle(r, amount, "người thuê đồng ý khấu trừ");
 		} else {
 			if (message == null || message.trim().length() < 5)
 				throw bad("Hãy nêu lý do phản đối");
@@ -127,6 +124,7 @@ public class DepositService {
 					"UPDATE DEPOSIT_CLAIMS SET status='disputed', renter_response=?, responded_at=SYSTIMESTAMP WHERE rental_id=?",
 					message, rid);
 			jdbc.update("UPDATE RENTALS SET deposit_status='disputed' WHERE rental_id=?", rid);
+			notify(r.get("OWNER_ID"), "Khách phản đối yêu cầu khấu trừ cọc, đơn được chuyển cho quản trị viên.");
 		}
 	}
 
@@ -142,47 +140,71 @@ public class DepositService {
 		jdbc.update(
 				"UPDATE DEPOSIT_CLAIMS SET status='resolved', final_deduct=?, admin_id=?, admin_note=?, resolved_at=SYSTIMESTAMP WHERE rental_id=?",
 				finalDeduct, adminId, note, rid);
-		settle(rid, dep, finalDeduct);
+		settle(r, finalDeduct, "quản trị viên đã xử lý tranh chấp cọc");
 	}
 
-	/** Chốt: trừ deduct cho chủ đồ, hoàn phần còn lại cho khách. */
-	private void settle(String rid, long deposit, long deduct) {
-		long refund = deposit - deduct;
-		if (deduct > 0)
-			ledger(rid, "DEDUCT", deduct, "Khấu trừ trả chủ đồ");
-		if (refund > 0)
-			ledger(rid, "RELEASE", refund, "Hoàn cọc cho khách");
-		String st = deduct == 0 ? "released" : (refund == 0 ? "forfeited" : "partially_deducted");
-		jdbc.update("UPDATE RENTALS SET deposit_status = ?, status = 'deposit_refunded' WHERE rental_id = ?", st, rid);
-		// TODO: chỗ này gọi hàm chuyển tiền thật (payout cho chủ đồ = deduct, hoàn
-		// ví/ngân hàng cho khách = refund)
-		// đang có sẵn trong RentalService của bạn.
+
+	/**
+	 * Thông báo trong app (bảng NOTIFICATIONS). Lỗi thông báo không được làm hỏng
+	 * giao dịch tiền.
+	 */
+	private void notify(Object userId, String msg) {
+		if (userId == null)
+			return;
+		try {
+			jdbc.update("INSERT INTO NOTIFICATIONS(user_id, message, type) VALUES (?,?,'deposit')",
+					((Number) userId).longValue(), msg.length() > 480 ? msg.substring(0, 480) : msg);
+		} catch (Exception ignore) {
+		}
 	}
 
-	/** Chạy mỗi 15 phút. Cần @EnableScheduling trên class Application. */
-	@Scheduled(fixedDelay = 900_000)
-	@Transactional
+	/**
+	 * Chot coc: deduct cho chu do (cong vao khoan giai ngan cua don), phan con lai hoan nguoi thue
+	 * (bang REFUNDS, hien o man "Chuyen tien" cua admin kem VietQR). Ghi so cai coc.
+	 */
+	private void settle(Map<String, Object> r, long deduct, String why) {
+		String rid = (String) r.get("RENTAL_ID");
+		long deposit = num(r.get("DEPOSIT"));
+		long d = Math.max(0, Math.min(deduct, deposit));
+		rentalService.settleDeposit(rid, d, why);
+		if (d > 0)
+			ledger(rid, "DEDUCT", d, "Khấu trừ trả chủ đồ");
+		if (deposit - d > 0)
+			ledger(rid, "RELEASE", deposit - d, "Hoàn cọc cho khách");
+	}
+
+	/**
+	 * Chay moi 15 phut (khong boc transaction chung: moi don chot trong transaction rieng,
+	 * mot don loi khong lam hong cac don khac).
+	 */
+	@Scheduled(initialDelay = 120_000, fixedDelay = 900_000)
 	public void autoJobs() {
 		if (!autoJobsEnabled)
 			return;
-		// 1) Chủ đồ không khiếu nại trong hạn -> hoàn 100% cọc
-		List<String> expired = jdbc
-				.queryForList(
-						"SELECT rental_id FROM RENTALS WHERE status='returned' AND deposit_status='held' "
-								+ "AND returned_at < SYSTIMESTAMP - INTERVAL '" + OWNER_CLAIM_DAYS + "' DAY",
-						String.class);
-		for (String id : expired) {
-			long dep = num(rental(id).get("DEPOSIT"));
-			settle(id, dep, 0);
+		// 1) Chu do khong yeu cau khau tru trong 3 ngay -> hoan 100% coc + giai ngan tien thue
+		for (String id : rentalService.overdueHeldDeposits(OWNER_CLAIM_DAYS)) {
+			try {
+				rentalService.settleDeposit(id, 0, "quá " + OWNER_CLAIM_DAYS + " ngày chủ đồ không yêu cầu khấu trừ");
+				Number dep = jdbc.queryForObject("SELECT deposit FROM RENTALS WHERE rental_id = ?", Number.class, id);
+				if (dep != null && dep.longValue() > 0)
+					ledger(id, "RELEASE", dep.longValue(), "Tự hoàn cọc sau " + OWNER_CLAIM_DAYS + " ngày");
+				log.info("Tu hoan coc don {}", id);
+			} catch (Exception e) {
+				log.error("Khong tu hoan coc duoc don {}: {}", id, e.getMessage());
+			}
 		}
-		// 2) Khách không phản hồi -> chuyển admin
-		List<String> silent = jdbc.queryForList("SELECT rental_id FROM DEPOSIT_CLAIMS WHERE status='pending' "
-				+ "AND created_at < SYSTIMESTAMP - INTERVAL '" + RENTER_RESPOND_HOURS + "' HOUR", String.class);
-		for (String id : silent) {
-			jdbc.update(
-					"UPDATE DEPOSIT_CLAIMS SET status='disputed', renter_response='(Khách không phản hồi trong hạn)' WHERE rental_id=?",
-					id);
-			jdbc.update("UPDATE RENTALS SET deposit_status='disputed' WHERE rental_id=?", id);
+		// 2) Khach khong phan hoi yeu cau khau tru trong 48 gio -> chuyen admin
+		try {
+			List<String> silent = jdbc.queryForList("SELECT rental_id FROM DEPOSIT_CLAIMS WHERE status='pending' "
+					+ "AND created_at < SYSTIMESTAMP - INTERVAL '" + RENTER_RESPOND_HOURS + "' HOUR", String.class);
+			for (String id : silent) {
+				jdbc.update(
+						"UPDATE DEPOSIT_CLAIMS SET status='disputed', renter_response='(Khách không phản hồi trong hạn)' WHERE rental_id=? AND status='pending'",
+						id);
+				jdbc.update("UPDATE RENTALS SET deposit_status='disputed' WHERE rental_id=?", id);
+			}
+		} catch (Exception e) {
+			log.error("Loi khi chuyen yeu cau khau tru coc qua han cho admin: {}", e.getMessage());
 		}
 	}
 }

@@ -95,6 +95,8 @@ public class AdminService {
 
         if ("verified".equals(status)) {
             ownerProfileRepository.findByUser_Id(userId).ifPresent(p -> { p.setVerifiedAt(LocalDateTime.now()); ownerProfileRepository.save(p); });
+            // Ban nhap soan trong luc cho KYC -> dua vao hang cho duyet san pham
+            itemRepository.findByOwner_IdAndStatus(userId, "draft").forEach(it -> { it.setStatus("pending_review"); itemRepository.save(it); });
             notificationService.notify(userId, "Hồ sơ KYC của bạn đã được duyệt. Bạn có thể đăng sản phẩm!", "KYC_VERIFIED");
         } else {
             notificationService.notify(userId, "Hồ sơ KYC bị từ chối: " + reason, "KYC_REJECTED");

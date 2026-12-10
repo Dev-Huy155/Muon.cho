@@ -29,6 +29,43 @@ public class OwnerProfile {
     @Column(name = "BANK_ACCOUNT")
     private String bankAccount;
 
+    // ---- Buoc 1: gian hang ----
+    @Column(name = "CITY")
+    private String city;
+
+    @Column(name = "DISTRICT")
+    private String district;
+
+    @Column(name = "ADDRESS_DETAIL")
+    private String addressDetail;
+
+    /** 1 = cho khach den lay */
+    @Column(name = "DELIVERY_PICKUP")
+    private Integer deliveryPickup = 1;
+
+    /** 1 = giao tan noi */
+    @Column(name = "DELIVERY_SHIP")
+    private Integer deliveryShip = 0;
+
+    // ---- Buoc 2: tai khoan nhan tien (tach rieng de tao ma VietQR) ----
+    /** Ma BIN ngan hang theo NAPAS, vd 970436 = Vietcombank */
+    @Column(name = "BANK_BIN")
+    private String bankBin;
+
+    @Column(name = "BANK_NAME")
+    private String bankName;
+
+    @Column(name = "BANK_ACCOUNT_NO")
+    private String bankAccountNo;
+
+    /** IN HOA KHONG DAU, phai trung ten tren CCCD */
+    @Column(name = "BANK_ACCOUNT_NAME")
+    private String bankAccountName;
+
+    /** 0 = chua xong, 1 = xong gian hang, 2 = xong tai khoan nhan tien (buoc 3 la KYC, doc tu USERS.KYC_STATUS) */
+    @Column(name = "ONBOARDING_STEP")
+    private Integer onboardingStep = 0;
+
     @Column(name = "VERIFIED_AT")
     private LocalDateTime verifiedAt;
 

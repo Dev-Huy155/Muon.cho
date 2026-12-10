@@ -41,4 +41,5 @@ src/resources/application.properties
 src/resources/application-*.properties
 !src/resources/application.properties.example
 uploads/
+uploads-private/
 *.log

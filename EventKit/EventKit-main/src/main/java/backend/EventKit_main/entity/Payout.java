@@ -36,6 +36,17 @@ public class Payout {
     @Column(name = "RELEASED_AT")
     private LocalDateTime releasedAt;
 
+    /** Admin da chuyen khoan that cho chu do */
+    @Column(name = "TRANSFERRED_AT")
+    private LocalDateTime transferredAt;
+
+    public LocalDateTime getTransferredAt() {
+        return transferredAt;
+    }
+
+    @Column(name = "TRANSFER_NOTE")
+    private String transferNote;
+
     @Column(name = "CREATED_AT", updatable = false)
     private LocalDateTime createdAt;
 

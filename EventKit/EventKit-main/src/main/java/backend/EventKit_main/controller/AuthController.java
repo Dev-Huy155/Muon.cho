@@ -41,6 +41,13 @@ public class AuthController {
         return ResponseEntity.ok(authService.register(req));
     }
 
+    /** Kiem tra ma OTP truoc (chua dung ma) - FE goi o buoc "Xac nhan" cua quen mat khau. */
+    @PostMapping("/verify-otp")
+    public ResponseEntity<Void> verifyOtp(@Valid @RequestBody VerifyOtpRequest req) {
+        authService.verifyOtp(req);
+        return ResponseEntity.noContent().build();
+    }
+
     @PostMapping("/reset-password")
     public ResponseEntity<Void> resetPassword(@Valid @RequestBody ResetPasswordRequest req) {
         authService.resetPassword(req);
@@ -73,6 +80,13 @@ public class AuthController {
     @PostMapping("/refresh")
     public ResponseEntity<AuthResponse> refresh(@RequestBody RefreshRequest req) {
         return ResponseEntity.ok(authService.refresh(req.getRefreshToken()));
+    }
+
+    /** Dang xuat: thu hoi refresh token cua thiet bi nay. Body: {"refreshToken":"..."} */
+    @PostMapping("/logout")
+    public ResponseEntity<Void> logout(@RequestBody(required = false) RefreshRequest req) {
+        authService.logout(req == null ? null : req.getRefreshToken());
+        return ResponseEntity.noContent().build();
     }
 
     @GetMapping("/me")
